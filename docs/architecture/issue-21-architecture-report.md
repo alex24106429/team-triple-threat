@@ -8,7 +8,7 @@
 **Status:** Draft - awaiting team review and approval; implementation and validation pending
 
 > [!IMPORTANT]
-> This document revises the original Antigravity architecture report. It describes a proposed design, not an implemented or tested security boundary. Repository-specific observations are inherited from the original report and must be checked against the current source code before implementation. No code changes, test results or team approvals are claimed in this revision.
+> This document revises the original architecture report. It describes a proposed design, not an implemented or tested security boundary. Repository-specific observations are inherited from the original report and must be checked against the current source code before implementation. No code changes, test results or team approvals are claimed in this revision.
 
 ## Executive summary
 
