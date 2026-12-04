@@ -304,6 +304,10 @@ def _validate_config(config: ServiceConfig) -> None:
         raise ServiceConfigError("pipe_max_instances must be between 1 and 254")
     if config.allowed_gui_exe and not Path(config.allowed_gui_exe).is_absolute():
         raise ServiceConfigError("allowed_gui_exe must be an absolute path")
+    if config.gui_thumbprint and not config.gui_verify_signature:
+        raise ServiceConfigError(
+            "gui_thumbprint cannot be used when gui_verify_signature is disabled"
+        )
 
 
 def normalize_config_paths(

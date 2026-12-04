@@ -7,13 +7,15 @@ Security is enforced in four layers:
 
 * The pipe DACL grants access only to ``NT AUTHORITY\\SYSTEM`` and
   ``BUILTIN\\Administrators`` and carries a High mandatory integrity label.
-* ``PIPE_REJECT_REMOTE_CLIENTS`` and ``FILE_FLAG_FIRST_PIPE_INSTANCE`` prevent
-  remote connections and pipe squatting.
-* The server inspects the connected client process token (elevation, admin
-  membership, integrity level) and, when configured, the client image path and
-  Authenticode signature.
+* ``PIPE_REJECT_REMOTE_CLIENTS`` and a permanently-open
+  ``FILE_FLAG_FIRST_PIPE_INSTANCE`` anchor prevent remote connections and pipe
+  squatting.
+* The server inspects the connected client process token (elevation, enabled
+  Administrators membership, integrity level) and, when configured, the client
+  image path and Authenticode signature.
 * The client verifies that the pipe server is running as SYSTEM (or the
-  configured service account).
+  configured service account) and opens the pipe with identification-only
+  impersonation.
 
 The pure-Python framing, queue and message builders are importable on every
 platform so the protocol can be tested without Windows or administrator rights.
@@ -53,6 +55,12 @@ ERROR_NO_DATA = 232
 ERROR_ACCESS_DENIED = 5
 ERROR_OPERATION_ABORTED = 995
 ERROR_INSUFFICIENT_BUFFER = 122
+ERROR_ALREADY_EXISTS = 183
+THREAD_TERMINATE = 0x0001
+GENERIC_WRITE = 0x40000000
+CREATE_ALWAYS = 2
+FILE_ATTRIBUTE_NORMAL = 0x80
+DACL_SECURITY_INFORMATION = 0x00000004
 
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
@@ -69,7 +77,8 @@ TOKEN_GROUPS = 2
 TOKEN_ELEVATION = 20
 TOKEN_INTEGRITY_LEVEL = 25
 SECURITY_MANDATORY_HIGH_RID = 0x00003000
-WIN_BUILTIN_ADMINISTRATORS_SID = 26
+SE_GROUP_ENABLED = 0x00000004
+SE_GROUP_USE_FOR_DENY_ONLY = 0x00000010
 
 
 class SECURITY_ATTRIBUTES(ctypes.Structure):
@@ -356,8 +365,11 @@ def _win32_api() -> dict[str, Any]:
     kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    kernel32.CancelIoEx.restype = wintypes.BOOL
+    kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+    kernel32.CancelSynchronousIo.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
     kernel32.ReadFile.argtypes = [
         wintypes.HANDLE,
         ctypes.c_void_p,
@@ -404,6 +416,23 @@ def _win32_api() -> dict[str, Any]:
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.CreateDirectoryW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(SECURITY_ATTRIBUTES),
+    ]
+    kernel32.CreateDirectoryW.restype = wintypes.BOOL
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(SECURITY_ATTRIBUTES),
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.DeleteFileW.argtypes = [wintypes.LPCWSTR]
+    kernel32.DeleteFileW.restype = wintypes.BOOL
 
     advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR,
@@ -426,19 +455,6 @@ def _win32_api() -> dict[str, Any]:
         ctypes.POINTER(wintypes.DWORD),
     ]
     advapi32.GetTokenInformation.restype = wintypes.BOOL
-    advapi32.CreateWellKnownSid.argtypes = [
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    advapi32.CreateWellKnownSid.restype = wintypes.BOOL
-    advapi32.CheckTokenMembership.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.BOOL),
-    ]
-    advapi32.CheckTokenMembership.restype = wintypes.BOOL
     advapi32.ConvertSidToStringSidW.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(wintypes.LPWSTR),
@@ -448,6 +464,12 @@ def _win32_api() -> dict[str, Any]:
     advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
     advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
     advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+    advapi32.SetFileSecurityW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetFileSecurityW.restype = wintypes.BOOL
 
     _WIN_API = {
         "kernel32": kernel32,
@@ -462,8 +484,7 @@ def _close_handle(handle: Any) -> None:
     if handle in (None, 0, INVALID_HANDLE_VALUE):
         return
     try:
-        api = _win32_api()
-        api["kernel32"].CloseHandle(handle)
+        _win32_api()["kernel32"].CloseHandle(handle)
     except Exception:
         pass
 
@@ -524,7 +545,7 @@ def _token_integrity(token: Any) -> int:
     class SID_AND_ATTRIBUTES(ctypes.Structure):
         _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
 
-    class TOKEN_MANDATORY_LABEL(ctypes.Structure):
+    class _TokenMandatoryLabel(ctypes.Structure):
         _fields_ = [("Label", SID_AND_ATTRIBUTES)]
 
     size = wintypes.DWORD()
@@ -542,7 +563,7 @@ def _token_integrity(token: Any) -> int:
         ctypes.byref(size),
     ):
         return 0
-    label = ctypes.cast(buffer, ctypes.POINTER(TOKEN_MANDATORY_LABEL)).contents
+    label = ctypes.cast(buffer, ctypes.POINTER(_TokenMandatoryLabel)).contents
     sid = label.Label.Sid
     count_ptr = api["advapi32"].GetSidSubAuthorityCount(sid)
     if not count_ptr:
@@ -557,7 +578,11 @@ def _token_integrity(token: Any) -> int:
 
 
 def _token_admin(token: Any) -> bool:
-    """Return True when the token contains BUILTIN\\Administrators."""
+    """Return True for an *enabled* BUILTIN\\Administrators group.
+
+    UAC split tokens also contain ``S-1-5-32-544`` but mark it
+    ``SE_GROUP_USE_FOR_DENY_ONLY``; that must not count as admin membership.
+    """
 
     api = _win32_api()
     wintypes = api["wintypes"]
@@ -589,7 +614,11 @@ def _token_admin(token: Any) -> bool:
         ctypes.POINTER(array_type),
     ).contents
     for entry in entries:
-        if _sid_to_string(entry.Sid) == "S-1-5-32-544":
+        if (
+            _sid_to_string(entry.Sid) == "S-1-5-32-544"
+            and (entry.Attributes & SE_GROUP_ENABLED)
+            and not (entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)
+        ):
             return True
     return False
 
@@ -689,7 +718,12 @@ _WINTRUST_ACTION_GENERIC_VERIFY_V2 = _GUID(
 
 
 def _powershell_signature_valid(path: str) -> bool:
-    """Fallback for catalog-signed files where WinVerifyTrust reports none."""
+    """Fallback for catalog-signed files where WinVerifyTrust reports none.
+
+    This spawns PowerShell from the service (only on GUI connect), so it may
+    itself appear in Sysmon process/image-load telemetry.  It is deliberately
+    not on the event hot path.
+    """
 
     escaped = str(path).replace("'", "''")
     script = (
@@ -789,7 +823,11 @@ def _verify_authenticode(path: str) -> bool:
 
 
 def _authenticode_thumbprint(path: str) -> str:
-    """Return the signer thumbprint using PowerShell (best effort)."""
+    """Return the signer thumbprint using PowerShell (best effort).
+
+    Like :func:`_powershell_signature_valid`, this runs only during GUI
+    authentication, never while processing Sysmon events.
+    """
 
     escaped = str(path).replace("'", "''")
     script = (
@@ -848,7 +886,7 @@ def verify_client(
         )
     if not admin:
         raise ClientVerificationError(
-            f"client process {pid} ({image}) is not a member of Administrators"
+            f"client process {pid} ({image}) has no enabled Administrators group"
         )
     if integrity < SECURITY_MANDATORY_HIGH_RID:
         raise ClientVerificationError(
@@ -891,49 +929,96 @@ def verify_client(
 # ---------------------------------------------------------------------------
 
 
-def _restrict_token_file(path: Path, logger: logging.Logger) -> None:
+def create_token_file(path: str | Path, logger: logging.Logger) -> tuple[str, Path | None]:
+    """Create a fresh dev-mode token with an admin-only ACL at creation time.
+
+    Returns ``(token, created_path)``.  The token is regenerated on every
+    service/foreground start; the file is removed when the pipe server closes.
+    """
+
+    token = secrets.token_hex(32)
+    token_path = Path(path)
     if sys.platform != "win32":
         try:
-            path.chmod(0o600)
-        except OSError:
-            pass
-        return
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            token_path.write_text(token + "\n", encoding="ascii")
+            token_path.chmod(0o600)
+            return token, token_path
+        except OSError as exc:
+            logger.warning("cannot write the GUI token file %s: %s", token_path, exc)
+            return token, None
+
+    api = _win32_api()
+    kernel32 = api["kernel32"]
+    advapi32 = api["advapi32"]
+    wintypes = api["wintypes"]
+    descriptor = None
     try:
-        subprocess.run(
-            [
-                "icacls",
-                str(path),
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:F",
-                "*S-1-5-32-544:F",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        attributes, descriptor = _security_attributes()
+        directory = str(token_path.parent)
+        ctypes.set_last_error(0)
+        if not kernel32.CreateDirectoryW(directory, ctypes.byref(attributes)):
+            error = ctypes.get_last_error()
+            if error != ERROR_ALREADY_EXISTS:
+                logger.warning(
+                    "cannot create the GUI token directory %s (Windows error %s)",
+                    directory,
+                    error,
+                )
+                return token, None
+            # Tighten an existing directory as well; the file ACL below is the
+            # primary protection, but this closes the inherited-permissions gap.
+            if not advapi32.SetFileSecurityW(
+                directory, DACL_SECURITY_INFORMATION, descriptor
+            ):
+                logger.debug(
+                    "cannot tighten the GUI token directory %s (Windows error %s)",
+                    directory,
+                    ctypes.get_last_error(),
+                )
+        # Remove a pre-existing file so CreateFileW applies our DACL at creation.
+        kernel32.DeleteFileW(str(token_path))
+        ctypes.set_last_error(0)
+        handle = kernel32.CreateFileW(
+            str(token_path),
+            GENERIC_WRITE,
+            0,
+            ctypes.byref(attributes),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("cannot restrict permissions on %s: %s", path, exc)
-
-
-def load_or_create_token(path: str | Path, logger: logging.Logger) -> str:
-    token_path = Path(path)
-    try:
-        if token_path.is_file():
-            existing = token_path.read_text(encoding="ascii").strip()
-            if existing:
-                return existing
-    except OSError:
-        pass
-    token = secrets.token_hex(32)
-    try:
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(token + "\n", encoding="ascii")
-        _restrict_token_file(token_path, logger)
-    except OSError as exc:
-        logger.warning("cannot write the GUI token file %s: %s", token_path, exc)
-    return token
+        if handle in (None, 0, INVALID_HANDLE_VALUE):
+            logger.warning(
+                "cannot create the GUI token file %s (Windows error %s)",
+                token_path,
+                ctypes.get_last_error(),
+            )
+            return token, None
+        try:
+            data = (token + "\n").encode("ascii")
+            written = wintypes.DWORD()
+            if not kernel32.WriteFile(
+                handle, data, len(data), ctypes.byref(written), None
+            ) or written.value != len(data):
+                logger.warning(
+                    "cannot write the GUI token file %s (Windows error %s)",
+                    token_path,
+                    ctypes.get_last_error(),
+                )
+                return token, None
+        finally:
+            _close_handle(handle)
+        return token, token_path
+    except Exception as exc:
+        logger.warning("cannot create the GUI token file %s: %s", token_path, exc)
+        return token, None
+    finally:
+        if descriptor:
+            try:
+                kernel32.LocalFree(descriptor)
+            except Exception:
+                pass
 
 
 class PipeServer:
@@ -970,12 +1055,18 @@ class PipeServer:
         self._client_done = threading.Event()
         self._hello: dict[str, Any] = hello_payload("starting")
         self._token: str | None = None
+        self._token_path: Path | None = None
+        self._anchor: Any = None
         self._listener: Any = None
         self._connected_handle: Any = None
         self._security_descriptor: Any = None
         self._threads: list[threading.Thread] = []
         self._writer_thread: threading.Thread | None = None
         self._reader_thread: threading.Thread | None = None
+        self._thread_handles: dict[str, Any] = {}
+        self._thread_handle_lock = threading.Lock()
+        self._closed_pipe_handles: set[int] = set()
+        self._pipe_handle_lock = threading.Lock()
         self.bind_error: str = ""
 
     @property
@@ -993,11 +1084,18 @@ class PipeServer:
             return
         if self._threads:
             return
+        self._stop.clear()
+        self._client_done.clear()
+        with self._pipe_handle_lock:
+            self._closed_pipe_handles.clear()
         if self.allow_dev_gui and not self.allowed_gui_exe:
             path = self.token_path
             if path is None:
                 path = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "sigmatch" / "gui.secret"
-            self._token = load_or_create_token(path, self.logger)
+            self._token, created_path = create_token_file(path, self.logger)
+            # Even if creation failed, remember the intended path so close()
+            # removes a stale token file from an earlier run.
+            self._token_path = created_path or Path(path)
         thread = threading.Thread(
             target=self._accept_loop,
             name="sigmatch-pipe-accept",
@@ -1043,17 +1141,15 @@ class PipeServer:
 
     def close(self) -> None:
         self._stop.set()
-        try:
-            api = _win32_api()
-            for handle in (self._listener, self._connected_handle):
-                if handle not in (None, 0, INVALID_HANDLE_VALUE):
-                    api["kernel32"].CancelIoEx(handle, None)
-        except Exception:
-            pass
-        _close_handle(self._listener)
-        _close_handle(self._connected_handle)
+        # CancelSynchronousIo (not CancelIoEx) is what interrupts the blocking
+        # ConnectNamedPipe/WriteFile calls on these non-overlapped handles.
+        self._cancel_synchronous_io()
+        self._close_pipe_handle(self._listener)
+        self._close_pipe_handle(self._connected_handle)
+        self._close_pipe_handle(self._anchor)
         self._listener = None
         self._connected_handle = None
+        self._anchor = None
         self._connected.clear()
         self._queue.clear()
         current = threading.current_thread()
@@ -1067,14 +1163,72 @@ class PipeServer:
         self._threads.clear()
         self._writer_thread = None
         self._reader_thread = None
+        self._free_security_descriptor()
+        if self._token_path is not None:
+            try:
+                self._token_path.unlink()
+            except OSError:
+                pass
+            self._token_path = None
+        self._token = None
 
     # -- server internals --------------------------------------------------
 
-    def _create_instance(self, first: bool) -> Any:
+    def _register_thread(self, name: str) -> None:
+        if self._stop.is_set():
+            return
+        try:
+            api = _win32_api()
+            kernel32 = api["kernel32"]
+            thread_id = kernel32.GetCurrentThreadId()
+            handle = kernel32.OpenThread(THREAD_TERMINATE, False, thread_id)
+            if handle:
+                with self._thread_handle_lock:
+                    self._thread_handles[name] = handle
+        except Exception:
+            pass
+
+    def _cancel_synchronous_io(self) -> None:
+        try:
+            api = _win32_api()
+            kernel32 = api["kernel32"]
+        except Exception:
+            return
+        with self._thread_handle_lock:
+            handles = list(self._thread_handles.values())
+            self._thread_handles.clear()
+        for handle in handles:
+            try:
+                kernel32.CancelSynchronousIo(handle)
+            except Exception:
+                pass
+            _close_handle(handle)
+
+    def _close_pipe_handle(self, handle: Any) -> None:
+        if handle in (None, 0, INVALID_HANDLE_VALUE):
+            return
+        try:
+            key = int(handle)
+        except (TypeError, ValueError):
+            key = id(handle)
+        with self._pipe_handle_lock:
+            if key in self._closed_pipe_handles:
+                return
+            self._closed_pipe_handles.add(key)
+        _close_handle(handle)
+
+    def _free_security_descriptor(self) -> None:
+        descriptor, self._security_descriptor = self._security_descriptor, None
+        if not descriptor:
+            return
+        try:
+            _win32_api()["kernel32"].LocalFree(descriptor)
+        except Exception:
+            pass
+
+    def _create_pipe_handle(self, attributes: Any, *, first: bool = False) -> Any:
         api = _win32_api()
         kernel32 = api["kernel32"]
-        attributes, descriptor = _security_attributes()
-        self._security_descriptor = descriptor
         open_mode = PIPE_ACCESS_DUPLEX
         if first:
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -1097,10 +1251,10 @@ class PipeServer:
         )
         if handle in (None, 0, INVALID_HANDLE_VALUE):
             error = ctypes.get_last_error()
-            if error == ERROR_ACCESS_DENIED and first:
+            if first:
                 self.bind_error = (
-                    f"the pipe {self.pipe_name!r} is already in use by another "
-                    "process; refusing to bind (pipe squatting protection)"
+                    f"cannot create the pipe {self.pipe_name!r} "
+                    f"(Windows error {error}); refusing to bind"
                 )
                 self.logger.error(self.bind_error)
                 self._stop.set()
@@ -1114,17 +1268,30 @@ class PipeServer:
         return handle
 
     def _accept_loop(self) -> None:
-        first = True
-        while not self._stop.is_set():
-            handle = self._create_instance(first)
-            first = False
+        self._register_thread("accept")
+        attributes = None
+        descriptor = None
+        handle = None
+        try:
+            attributes, descriptor = _security_attributes()
+            self._security_descriptor = descriptor
+            # Keep the FIRST_PIPE_INSTANCE handle open for the lifetime of the
+            # server and reuse it for every client.  Reusing the handle means
+            # the pipe name never disappears between connections, so a squatter
+            # cannot win a race after the first client disconnects.
+            handle = self._create_pipe_handle(attributes, first=True)
             if handle is None:
-                if self._stop.wait(0.5):
-                    break
-                continue
-            self._listener = handle
-            try:
+                return
+            self._anchor = handle
+            while not self._stop.is_set():
+                self._listener = handle
                 if not self._wait_for_client(handle):
+                    if self._stop.is_set():
+                        break
+                    try:
+                        _win32_api()["kernel32"].DisconnectNamedPipe(handle)
+                    except Exception:
+                        pass
                     continue
                 if self._connected.is_set():
                     self.logger.debug("rejecting a second GUI connection")
@@ -1137,9 +1304,13 @@ class PipeServer:
                     self._disconnect(handle)
                     continue
                 self._serve(handle)
-            finally:
-                self._listener = None
-                _close_handle(handle)
+        except Exception:
+            self.logger.exception("named-pipe accept loop failed")
+            self._stop.set()
+        finally:
+            self._anchor = None
+            self._close_pipe_handle(handle)
+            self._free_security_descriptor()
 
     def _wait_for_client(self, handle: Any) -> bool:
         api = _win32_api()
@@ -1251,6 +1422,7 @@ class PipeServer:
             self._reader_thread = None
 
     def _writer_loop(self, handle: Any) -> None:
+        self._register_thread("writer")
         while not self._stop.is_set() and not self._client_done.is_set():
             message = self._queue.get(timeout=0.2)
             if message is None:
@@ -1263,6 +1435,7 @@ class PipeServer:
                 return
 
     def _reader_loop(self, handle: Any) -> None:
+        self._register_thread("reader")
         api = _win32_api()
         wintypes = api["wintypes"]
         kernel32 = api["kernel32"]
@@ -1322,8 +1495,6 @@ class PipeServer:
 
     def _disconnect(self, handle: Any) -> None:
         try:
-            api = _win32_api()
-            api["kernel32"].CancelIoEx(handle, None)
-            api["kernel32"].DisconnectNamedPipe(handle)
+            _win32_api()["kernel32"].DisconnectNamedPipe(handle)
         except Exception:
             pass

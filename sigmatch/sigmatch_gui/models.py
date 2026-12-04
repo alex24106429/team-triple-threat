@@ -16,6 +16,8 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import QApplication
 
+from .render import event_type_name
+
 LEVELS = {
     "informational": 0,
     "low": 1,
@@ -271,8 +273,6 @@ class EventTableModel(QAbstractTableModel):
             if column == 0:
                 return _local_timestamp(event)
             if column == 1:
-                from .render import event_type_name
-
                 return f"{event.event_id}  {event_type_name(event.event_id)}"
             if column == 2:
                 return " ".join(row.summary.splitlines())
@@ -286,8 +286,6 @@ class EventTableModel(QAbstractTableModel):
             return None
 
         if role == Qt.ItemDataRole.ToolTipRole:
-            from .render import event_type_name
-
             tooltip = [
                 f"{_local_timestamp(event) or '(no timestamp)'}",
                 f"Event {event.event_id}: {event_type_name(event.event_id)}",

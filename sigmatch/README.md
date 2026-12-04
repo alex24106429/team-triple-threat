@@ -160,8 +160,9 @@ Common options for `install`:
 * `--gui-thumbprint THUMBPRINT` - expected signer thumbprint for the configured
   GUI binary.
 * `--no-gui-signature-check` - skip the Authenticode check (development only).
-* `--allow-dev-gui` - allow the GUI to connect with the per-boot token in
-  `%ProgramData%\sigmatch\gui.secret`.  Use only for development.  A custom
+* `--allow-dev-gui` - allow the GUI to connect with the per-start token in
+  `%ProgramData%\sigmatch\gui.secret` (regenerated on each service start and
+  removed when the pipe server closes).  Use only for development.  A custom
   `--service-name` uses `gui-<name>.secret`; pass that path to the GUI with
   `--gui-token-file`.
 * `--pipe-name NAME` - named-pipe path (default `\\.\pipe\sigmatch`).
@@ -215,7 +216,7 @@ Messages are newline-delimited JSON:
   `status` (`running`, `error`, totals) and `event` (event fields plus the
   matched rule metadata).
 * **GUI -> Service:** `retry` (reload rules / restart ETW after an error) and,
-  in dev mode, `auth` with the per-boot token.
+  in dev mode, `auth` with the per-start token.
 
 The service never blocks on the GUI: events are pushed through a bounded queue
 (2000 messages by default) that drops the oldest unmatched event first, and

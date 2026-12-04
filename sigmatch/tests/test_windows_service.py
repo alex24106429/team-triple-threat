@@ -172,6 +172,111 @@ def test_run_service_publishes_an_error_and_exits_in_foreground(monkeypatch):
     assert pipe.hello[-1][1]["error"]["message"]
 
 
+def test_run_service_auto_retries_without_gui(monkeypatch):
+    from sigmatch.rules import LoadResult, RuleSet
+
+    class FakeSource:
+        def start(self, on_subscribe=None):
+            pass
+
+        def close(self):
+            pass
+
+        def __iter__(self):
+            return iter(())
+
+    class FakePipe:
+        def __init__(self, **kwargs):
+            self.hello = []
+            self.connected = False
+            self.bind_error = ""
+
+        def start(self):
+            pass
+
+        def publish_hello(self, state, **fields):
+            self.hello.append((state, fields))
+
+        def publish_status(self, state, **fields):
+            pass
+
+        def publish_progress(self, stage, current, total, path=""):
+            pass
+
+        def publish_event(self, event, rules):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "sigmatch.windows_service.PipeServer", lambda **kwargs: FakePipe()
+    )
+    monkeypatch.setattr(
+        "sigmatch.windows_service.EtwSource", lambda *args, **kwargs: FakeSource()
+    )
+    monkeypatch.setattr(
+        "sigmatch.windows_service.SERVICE_RETRY_INITIAL_DELAY", 0.05
+    )
+    monkeypatch.setattr(
+        "sigmatch.windows_service.SERVICE_RETRY_MAX_DELAY", 0.05
+    )
+
+    stop = threading.Event()
+    calls = []
+
+    def load(config, logger, ipc=None):
+        calls.append(1)
+        if len(calls) == 1:
+            from sigmatch.config import ServiceStartupError
+
+            raise ServiceStartupError("transient")
+        stop.set()
+        return RuleSet([]), LoadResult(), []
+
+    monkeypatch.setattr("sigmatch.windows_service._load_monitor_rules", load)
+    config = ServiceConfig(
+        rules=["C:/rules"], json_out="", event_log=False, log_file=""
+    )
+    code = run_service(
+        config,
+        stop,
+        logging.getLogger("test"),
+        foreground=False,
+    )
+    assert code == 0
+    assert len(calls) == 2
+
+
+def test_run_foreground_preserves_hardened_gui_policy(monkeypatch, tmp_path):
+    import sigmatch.windows_service as service
+
+    gui = tmp_path / "sigmatch-gui.exe"
+    config = ServiceConfig(
+        rules=["C:/rules"],
+        json_out="",
+        event_log=False,
+        log_file="",
+        allowed_gui_exe=str(gui),
+        allow_dev_gui=False,
+        gui_verify_signature=False,
+    )
+    monkeypatch.setattr(service, "_require_windows_service_support", lambda: None)
+    monkeypatch.setattr(service, "_require_admin", lambda: None)
+    monkeypatch.setattr(service, "load_service_config", lambda *a, **k: config)
+    captured = {}
+
+    def fake_run(cfg, stop_event, logger, **kwargs):
+        captured["config"] = cfg
+        return 0
+
+    monkeypatch.setattr(service, "run_service", fake_run)
+    code = service.run_foreground(tmp_path / "service.json", "test")
+    assert code == 0
+    assert captured["config"].allowed_gui_exe == str(gui)
+    assert captured["config"].allow_dev_gui is False
+
+
 def _integration_enabled() -> bool:
     return os.environ.get("SIGMATCH_RUN_SERVICE_TEST") == "1"
 

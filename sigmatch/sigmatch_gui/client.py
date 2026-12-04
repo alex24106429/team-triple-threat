@@ -24,14 +24,20 @@ ERROR_PIPE_BUSY = 231
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 OPEN_EXISTING = 3
+SECURITY_SQOS_PRESENT = 0x00100000
+SECURITY_IDENTIFICATION = 0x00010000
+_CLIENT_OPEN_FLAGS = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_USER = 1
+TOKEN_GROUPS = 2
 TOKEN_ELEVATION = 20
 TOKEN_INTEGRITY_LEVEL = 25
 SECURITY_MANDATORY_HIGH_RID = 0x00003000
-WIN_BUILTIN_ADMINISTRATORS_SID = 26
+THREAD_TERMINATE = 0x0001
+SE_GROUP_ENABLED = 0x00000004
+SE_GROUP_USE_FOR_DENY_ONLY = 0x00000010
 
 
 class _MessageBuffer:
@@ -109,8 +115,11 @@ def _api() -> dict[str, Any]:
     kernel32.WriteFile.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    kernel32.CancelIoEx.restype = wintypes.BOOL
+    kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+    kernel32.CancelSynchronousIo.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
     kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
     kernel32.WaitNamedPipeW.restype = wintypes.BOOL
     kernel32.GetNamedPipeServerProcessId.argtypes = [
@@ -144,19 +153,6 @@ def _api() -> dict[str, Any]:
         ctypes.POINTER(wintypes.DWORD),
     ]
     advapi32.GetTokenInformation.restype = wintypes.BOOL
-    advapi32.CreateWellKnownSid.argtypes = [
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    advapi32.CreateWellKnownSid.restype = wintypes.BOOL
-    advapi32.CheckTokenMembership.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.BOOL),
-    ]
-    advapi32.CheckTokenMembership.restype = wintypes.BOOL
     advapi32.ConvertSidToStringSidW.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(wintypes.LPWSTR),
@@ -235,9 +231,7 @@ class _NamedPipeStream:
             return
         self._closed = True
         try:
-            api = _api()
-            api["kernel32"].CancelIoEx(self.handle, None)
-            api["kernel32"].CloseHandle(self.handle)
+            _api()["kernel32"].CloseHandle(self.handle)
         except Exception:
             pass
 
@@ -252,7 +246,7 @@ def _open_named_pipe(pipe_name: str) -> _NamedPipeStream:
         0,
         None,
         OPEN_EXISTING,
-        0,
+        _CLIENT_OPEN_FLAGS,
         None,
     )
     if handle in (None, 0, INVALID_HANDLE_VALUE):
@@ -265,7 +259,7 @@ def _open_named_pipe(pipe_name: str) -> _NamedPipeStream:
                 0,
                 None,
                 OPEN_EXISTING,
-                0,
+                _CLIENT_OPEN_FLAGS,
                 None,
             )
             if handle in (None, 0, INVALID_HANDLE_VALUE):
@@ -357,12 +351,12 @@ def _token_info(token: Any) -> tuple[str, bool, bool, int]:
         ]
 
     size = wintypes.DWORD()
-    advapi32.GetTokenInformation(token, 2, None, 0, ctypes.byref(size))
+    advapi32.GetTokenInformation(token, TOKEN_GROUPS, None, 0, ctypes.byref(size))
     admin = False
     if size.value:
         groups_buffer = ctypes.create_string_buffer(size.value)
         if advapi32.GetTokenInformation(
-            token, 2, groups_buffer, size.value, ctypes.byref(size)
+            token, TOKEN_GROUPS, groups_buffer, size.value, ctypes.byref(size)
         ):
             groups = ctypes.cast(
                 groups_buffer, ctypes.POINTER(_TOKEN_GROUPS)
@@ -374,6 +368,8 @@ def _token_info(token: Any) -> tuple[str, bool, bool, int]:
             ).contents
             admin = any(
                 _sid_to_string(entry.Sid) == "S-1-5-32-544"
+                and (entry.Attributes & SE_GROUP_ENABLED)
+                and not (entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)
                 for entry in entries
             )
     return sid, elevated, admin, integrity
@@ -452,6 +448,9 @@ class PipeClient(QObject):
         self._stream: Any = None
         self._send_lock = threading.Lock()
         self._connected = False
+        self._wake = threading.Event()
+        self._native_thread_handle: Any = None
+        self._native_thread_lock = threading.Lock()
 
     @property
     def connected(self) -> bool:
@@ -459,8 +458,11 @@ class PipeClient(QObject):
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
+            # Interrupt the reconnect backoff so a Retry click reconnects now.
+            self._wake.set()
             return
         self._stop.clear()
+        self._wake.clear()
         self._thread = threading.Thread(
             target=self._run,
             name="sigmatch-gui-client",
@@ -470,6 +472,8 @@ class PipeClient(QObject):
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
+        self._cancel_reader_io()
         stream, self._stream = self._stream, None
         if stream is not None:
             try:
@@ -482,7 +486,10 @@ class PipeClient(QObject):
             thread.join(timeout=3.0)
 
     def retry(self) -> bool:
-        return self._send({"type": "retry"})
+        sent = self._send({"type": "retry"})
+        if not sent:
+            self._wake.set()
+        return sent
 
     def _send(self, message: dict[str, Any]) -> bool:
         data = (
@@ -520,7 +527,36 @@ class PipeClient(QObject):
         except OSError:
             return ""
 
+    def _register_reader_thread(self) -> None:
+        if self._stop.is_set():
+            return
+        if sys.platform != "win32" or self._connector is not _open_named_pipe:
+            return
+        try:
+            api = _api()
+            thread_id = api["kernel32"].GetCurrentThreadId()
+            handle = api["kernel32"].OpenThread(THREAD_TERMINATE, False, thread_id)
+            if handle:
+                with self._native_thread_lock:
+                    self._native_thread_handle = handle
+        except Exception:
+            pass
+
+    def _cancel_reader_io(self) -> None:
+        with self._native_thread_lock:
+            handle, self._native_thread_handle = self._native_thread_handle, None
+        if not handle:
+            return
+        try:
+            api = _api()
+            api["kernel32"].CancelSynchronousIo(handle)
+            api["kernel32"].CloseHandle(handle)
+        except Exception:
+            pass
+
     def _run(self) -> None:
+        self._register_reader_thread()
+        self._wake.clear()
         while not self._stop.is_set():
             stream = None
             try:
@@ -556,7 +592,9 @@ class PipeClient(QObject):
                     except Exception:
                         pass
                 self.connection_changed.emit(False)
-            self._stop.wait(0.75)
+            self._wake.wait(0.75)
+            self._wake.clear()
+        self._cancel_reader_io()
 
 
 __all__ = [

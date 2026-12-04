@@ -724,15 +724,25 @@ class MainWindow(QMainWindow):
     def _retry(self) -> None:
         if self._closing:
             return
+        connected = getattr(self._client, "connected", True)
+        if connected:
+            self._banner.show_loading(
+                "Retrying...",
+                "Asking the sigmatch service to reload rules and restart ETW.",
+                None,
+                None,
+            )
+            self._status_label.setText("Retrying the sigmatch service...")
+            if self._client.retry():
+                return
         self._banner.show_loading(
-            "Retrying...",
-            "Asking the sigmatch service to reload rules and restart ETW.",
+            "Reconnecting...",
+            "Waiting for the sigmatch service named pipe.",
             None,
             None,
         )
-        self._status_label.setText("Retrying the sigmatch service...")
-        if not self._client.retry():
-            self._client.start()
+        self._status_label.setText("Reconnecting to the sigmatch service...")
+        self._client.start()
 
     @pyqtSlot(object)
     def _ipc_message(self, payload: object) -> None:
@@ -753,10 +763,10 @@ class MainWindow(QMainWindow):
         self._state = state
         self._rules_count = int(payload.get("rules_count") or 0)
         self._files_scanned = int(payload.get("files_scanned") or 0)
-        self._total_events = int(payload.get("total_events") or self._total_events)
-        self._total_matches = int(
-            payload.get("total_matches") or self._total_matches
-        )
+        if "total_events" in payload and payload["total_events"] is not None:
+            self._total_events = int(payload["total_events"])
+        if "total_matches" in payload and payload["total_matches"] is not None:
+            self._total_matches = int(payload["total_matches"])
 
         warning = payload.get("warning")
         error = payload.get("error")

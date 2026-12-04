@@ -35,6 +35,17 @@ from sigmatch.ipc import (
 TS = datetime(2026, 12, 4, 12, 0, 0, 123456, tzinfo=timezone.utc)
 
 
+def _is_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+
+
 def _event():
     return event_from_etw(1, {"Image": r"C:\Windows\System32\cmd.exe"}, TS)
 
@@ -184,14 +195,21 @@ def test_pipe_server_tracks_totals_for_late_clients(tmp_path):
     assert server._hello["total_matches"] == 1
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows security descriptor")
-def _is_admin() -> bool:
-    if sys.platform != "win32":
-        return False
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
+@pytest.mark.skipif(
+    sys.platform == "win32" and not _is_admin(),
+    reason="the hardened token file ACL requires administrator rights on Windows",
+)
+def test_create_token_file_regenerates_and_removes(tmp_path):
+    from sigmatch.ipc import create_token_file
+
+    token_path = tmp_path / "gui.secret"
+    first, first_path = create_token_file(token_path, logging.getLogger("ipc-test"))
+    second, second_path = create_token_file(token_path, logging.getLogger("ipc-test"))
+    assert first_path == second_path == token_path
+    assert first != second
+    assert token_path.read_text(encoding="ascii").strip() == second
+    token_path.unlink()
+    assert not token_path.exists()
 
 
 @pytest.mark.skipif(
@@ -201,14 +219,16 @@ def _is_admin() -> bool:
 def test_windows_pipe_server_binds_with_hardened_descriptor(tmp_path):
     from sigmatch.ipc import PipeServer
 
+    token_path = tmp_path / "gui.secret"
     server = PipeServer(
         pipe_name=r"\\.\pipe\sigmatch-ipc-" + uuid.uuid4().hex,
         allow_dev_gui=True,
-        token_path=tmp_path / "gui.secret",
+        token_path=token_path,
         logger=logging.getLogger("ipc-test"),
     )
     server.start()
     try:
+        assert token_path.exists()
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and not server._threads:
             time.sleep(0.02)
@@ -217,8 +237,10 @@ def test_windows_pipe_server_binds_with_hardened_descriptor(tmp_path):
         assert server.bind_error == ""
     finally:
         server.close()
+    assert not token_path.exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows security descriptor")
 def test_windows_security_attributes_can_be_created():
     from sigmatch.ipc import _security_attributes
 

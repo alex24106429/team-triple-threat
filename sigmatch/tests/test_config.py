@@ -76,6 +76,11 @@ def test_service_config_rejects_bad_values(tmp_path):
         ServiceConfig.from_dict({"pipe_max_instances": 300}, base=tmp_path)
     resolved = ServiceConfig.from_dict({"allowed_gui_exe": "relative.exe"}, base=tmp_path)
     assert Path(resolved.allowed_gui_exe) == tmp_path / "relative.exe"
+    with pytest.raises(ServiceConfigError):
+        ServiceConfig.from_dict(
+            {"gui_thumbprint": "ABC", "gui_verify_signature": False},
+            base=tmp_path,
+        )
 
 
 def test_default_paths_are_machine_wide():

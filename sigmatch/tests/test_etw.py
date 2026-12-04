@@ -8,7 +8,6 @@ from sigmatch.events import (
     event_from_etw,
     normalize_etw_value,
 )
-from sigmatch_gui.render import render_event_xml
 from sigmatch.rules import RuleSet, load_rules
 
 TS = datetime(2026, 11, 26, 14, 2, 56, 563292, tzinfo=timezone.utc)
@@ -100,16 +99,6 @@ def test_etw_event_matches_rule(tmp_path):
     props = dict(PROCESS_ACCESS_PROPS, TargetImage=r"C:\Windows\System32\lsass.exe")
     etw_event = event_from_etw(10, props, TS)
     assert [r.title for r in ruleset.match(10, etw_event.lookup)] == ["ETW parity rule"]
-
-
-def test_render_event_xml():
-    etw_event = event_from_etw(10, PROCESS_ACCESS_PROPS, TS, computer="TESTHOST")
-    rendered = render_event_xml(etw_event)
-    assert rendered.startswith("<Event ")
-    assert "EventRecordID" not in rendered  # ETW has none
-    assert "<EventID>10</EventID>" in rendered
-    assert 'Name="CommandLine"' not in rendered
-    assert 'Name="GrantedAccess"' in rendered and ">0x1410</Data>" in rendered
 
 
 def test_event_from_etw_skips_empty_properties():

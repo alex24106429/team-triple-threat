@@ -32,7 +32,7 @@ from sigmatch_gui.models import (
     LiveEventRow,
     _overflow_indices,
 )
-from sigmatch_gui.render import event_summary
+from sigmatch_gui.render import event_summary, render_event_xml
 from sigmatch_gui.window import MainWindow, choose_style_name, load_application_icon
 
 TS = datetime(2026, 1, 2, 3, 4, 5, 123456, tzinfo=timezone.utc)
@@ -48,6 +48,7 @@ class FakeClient(QObject):
         self.started = 0
         self.stopped = 0
         self.retries = 0
+        self.connected = True
 
     def start(self):
         self.started += 1
@@ -57,7 +58,7 @@ class FakeClient(QObject):
 
     def retry(self):
         self.retries += 1
-        return True
+        return self.connected
 
 
 @pytest.fixture(scope="session")
@@ -247,6 +248,21 @@ def test_event_summaries():
 
     empty = _event(99)
     assert event_summary(empty) == "(no event data)"
+
+
+def test_render_event_xml():
+    event = _event(
+        10,
+        Image=r"C:\Windows\System32\taskmgr.exe",
+        GrantedAccess="0x1410",
+        CallTrace=r"C:\Windows\SYSTEM32\ntdll.dll+9dab4",
+    )
+    rendered = render_event_xml(event)
+    assert rendered.startswith("<Event ")
+    assert "EventRecordID" not in rendered  # ETW has none
+    assert "<EventID>10</EventID>" in rendered
+    assert 'Name="CommandLine"' not in rendered
+    assert 'Name="GrantedAccess"' in rendered and ">0x1410</Data>" in rendered
 
 
 def test_table_model_rows_and_cap(qapp):
@@ -572,6 +588,44 @@ def test_hello_progress_status_and_error_banner(qapp):
         assert window._banner._title.text() == "Service failed"
         window._banner._retry_button.click()
         assert client.retries == 1
+    finally:
+        window.close()
+        qapp.processEvents()
+
+
+def test_hello_zero_totals_reset_stale_counts(qapp):
+    client = FakeClient()
+    window = MainWindow(client, auto_start=False)
+    try:
+        window._total_events = 99
+        window._total_matches = 42
+        window._ipc_message(
+            {
+                "type": "hello",
+                "state": "running",
+                "rules_count": 1,
+                "files_scanned": 1,
+                "total_events": 0,
+                "total_matches": 0,
+            }
+        )
+        assert window._total_events == 0
+        assert window._total_matches == 0
+        assert "Events 0" in window._totals_label.text()
+        assert "Matches 0" in window._totals_label.text()
+    finally:
+        window.close()
+        qapp.processEvents()
+
+
+def test_retry_while_disconnected_reconnects(qapp):
+    client = FakeClient()
+    client.connected = False
+    window = MainWindow(client, auto_start=False)
+    try:
+        window._retry()
+        assert client.started == 1
+        assert "Reconnecting" in window._banner._title.text()
     finally:
         window.close()
         qapp.processEvents()

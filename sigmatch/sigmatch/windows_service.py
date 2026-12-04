@@ -71,6 +71,8 @@ except ImportError as _exc:  # pragma: no cover - non-Windows / optional extra
 
 LOGGER_NAME = "sigmatch.service"
 LOG_FORMAT = "%(asctime)s %(levelname)-8s %(message)s"
+SERVICE_RETRY_INITIAL_DELAY = 2.0
+SERVICE_RETRY_MAX_DELAY = 30.0
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +276,7 @@ def run_service(
         logger=logger,
     )
     exit_code = 0
+    retry_delay = SERVICE_RETRY_INITIAL_DELAY
     try:
         pipe.start()
         if pipe.bind_error:
@@ -335,6 +338,8 @@ def run_service(
                     max_events=config.max_events,
                 )
                 stats: MonitorStats = monitor.run()
+                if stats.events:
+                    retry_delay = SERVICE_RETRY_INITIAL_DELAY
                 if stop_event.is_set():
                     break
                 problem = {
@@ -379,11 +384,30 @@ def run_service(
 
             if foreground or stop_event.is_set():
                 break
-            logger.info("Waiting for the GUI to request a retry")
+            logger.info(
+                "Waiting up to %.0fs for the GUI retry; the service will "
+                "retry automatically after that",
+                retry_delay,
+            )
+            retry_requested = False
+            deadline = time.monotonic() + retry_delay
             while not stop_event.is_set():
-                if retry_event.wait(0.5):
-                    logger.info("Retry requested by the GUI")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
+                if retry_event.wait(min(0.5, remaining)):
+                    retry_requested = True
+                    break
+            if stop_event.is_set():
+                break
+            if retry_requested:
+                logger.info("Retry requested by the GUI")
+                retry_delay = SERVICE_RETRY_INITIAL_DELAY
+            else:
+                logger.info("Auto-retrying after %.0fs", retry_delay)
+                retry_delay = min(
+                    retry_delay * 2.0, SERVICE_RETRY_MAX_DELAY
+                )
     finally:
         pipe.close()
     return exit_code
@@ -983,9 +1007,15 @@ def uninstall_service(args: Any) -> int:
                 data_paths.append(Path(config.json_out))
             if config.log_file:
                 data_paths.append(Path(config.log_file))
+            if config.gui_token_path:
+                data_paths.append(Path(config.gui_token_path))
         else:
             data_paths.extend(
-                [default_alerts_path(service_name), default_log_path(service_name)]
+                [
+                    default_alerts_path(service_name),
+                    default_log_path(service_name),
+                    default_gui_token_path(service_name),
+                ]
             )
         for path in data_paths:
             try:
@@ -1048,14 +1078,16 @@ def run_foreground(
         print(f"[sigmatch] {exc}", file=sys.stderr)
         return 2
 
-    # A foreground run is a development/debugging mode: permit the per-boot
+    # A foreground run is a development/debugging mode: permit the per-start
     # token handshake so the GUI can connect without a signed Program Files
     # binary.  Installed services still require an explicit policy.
-    config.allow_dev_gui = True
-    config.allowed_gui_exe = ""
-    # The GUI defaults to %ProgramData%\sigmatch\gui.secret; use the same
-    # path for every foreground/debug instance so no extra flag is needed.
-    config.gui_token_path = str(default_gui_token_path())
+    if not config.allowed_gui_exe and not config.allow_dev_gui:
+        # Development default only: never overwrite an explicit hardened
+        # allowed_gui_exe policy from service.json.
+        config.allow_dev_gui = True
+        # The GUI defaults to %ProgramData%\sigmatch\gui.secret; use the same
+        # path for foreground/debug instances so no extra flag is needed.
+        config.gui_token_path = str(default_gui_token_path())
     logger = setup_logging(config, service_name, foreground=True)
     stop_event = threading.Event()
     try:

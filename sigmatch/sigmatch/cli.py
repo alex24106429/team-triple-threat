@@ -244,7 +244,7 @@ def _build_service_parser(
         "--allow-dev-gui",
         action="store_true",
         help=(
-            "Allow the GUI to connect with the per-boot token in "
+            "Allow the GUI to connect with the per-start token in "
             "%%ProgramData%%\\sigmatch\\gui.secret. Use only for development."
         ),
     )
