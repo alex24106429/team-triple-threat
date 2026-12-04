@@ -49,42 +49,45 @@ These supporting stakeholders are relevant but do not all need to be interviewed
 The diagram places the self-employed professional at the centre of the security ecosystem. Arrows are labelled to show the type of relationship rather than simply listing connected parties.
 
 ```mermaid
-flowchart LR
-    U["S1: Self-employed<br/>professional"]
+flowchart TD
+    U["S1: Self-employed professionals"]
     C["S2: Clients"]
-    E["S3: IT and<br/>cybersecurity experts"]
-    P["S4: Existing security<br/>providers"]
+    E["S3: IT and cybersecurity experts"]
+    P["S4: Existing security providers"]
     T["S5: Team Triple Threat"]
-    D["AI-assisted EDR<br/>prototype"]
     S["S6: Supervisor"]
-    W["S7: OS and software<br/>providers / maintainers"]
-    A["S8: External AI provider<br/>(conditional)"]
-    R["S9: Data Protection<br/>Authority"]
+    W["S7: OS and software providers"]
+    A["S8: External AI provider (conditional)"]
+    R["S9: Data Protection Authority"]
     N["S10: NCSC"]
+    D["AI-assisted EDR prototype"]
 
-    C <-->|"Assignments, documents and services"| U
-    U <-->|"Advice and incident support, if sought"| E
-    U <-->|"Existing protection and alerts"| P
-    E -->|"Independent technical review"| T
-    U -->|"Needs, feedback and response choices"| D
-    D -->|"Evidence, explanation and uncertainty"| U
-    U -->|"Interview and usability feedback"| T
-    T -->|"Design, development and testing"| D
-    P -.->|"Compatibility and response overlap"| D
-    S <-->|"Feedback, progress and scope approval"| T
-    W -->|"Platform, telemetry and rule dependencies"| D
-    D -.->|"Minimised context, only if cloud AI is enabled"| A
-    A -.->|"Advisory inference output"| D
-    R -.->|"Data protection oversight"| U
-    R -.->|"Applicable privacy obligations"| T
-    N -.->|"Public cybersecurity guidance"| U
-    N -.->|"Research guidance"| T
+    C <-->|Documents and services| U
+    E <-->|Advice and support| U
+    P <-->|Protection and alerts| U
+
+    U -->|Response decisions| D
+    D -->|Evidence and explanations| U
+    U -->|User feedback| T
+    E -->|Technical review| T
+    T -->|Development and testing| D
+    S <-->|Feedback and approval| T
+    W -->|Technical dependencies| D
+
+    P -.->|Compatibility| D
+    D -.->|Minimised context| A
+    A -.->|AI analysis| D
+    R -.->|Privacy oversight| U
+    R -.->|Privacy obligations| T
+    N -.->|Security guidance| U
+    N -.->|Research guidance| T
 
     classDef primary fill:#dbeafe,stroke:#2563eb,color:#172554;
-    classDef prototype fill:#dcfce7,stroke:#15803d,color:#14532d;
+    classDef product fill:#dcfce7,stroke:#15803d,color:#14532d;
     classDef supporting fill:#f1f5f9,stroke:#64748b,color:#1e293b;
+
     class U,C,E,P primary;
-    class D prototype;
+    class D product;
     class T,S,W,A,R,N supporting;
 ```
 
