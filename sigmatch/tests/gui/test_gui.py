@@ -737,6 +737,50 @@ def test_service_rejects_wrong_gui_image(qapp, tmp_path, caplog):
         server.close()
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32" or not is_admin(),
+    reason="named-pipe worker-thread handle test requires Windows and administrator rights",
+)
+def test_pipe_server_releases_worker_thread_handles(qapp, tmp_path):
+    from sigmatch.ipc import PipeServer
+    from sigmatch_gui.client import PipeClient
+
+    pipe_name = r"\\.\pipe\sigmatch-threads-" + uuid.uuid4().hex
+    token_path = tmp_path / "sub" / "gui.secret"
+    server = PipeServer(
+        pipe_name=pipe_name,
+        allow_dev_gui=True,
+        token_path=token_path,
+        logger=__import__("logging").getLogger("threads-test"),
+    )
+    server.start()
+    try:
+        for _ in range(2):
+            client = PipeClient(
+                pipe_name,
+                token_path=token_path,
+                allow_elevated_server=True,
+            )
+            messages = []
+            client.message.connect(messages.append)
+            client.start()
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and not messages:
+                qapp.processEvents()
+                time.sleep(0.05)
+            assert messages
+            client.stop()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                qapp.processEvents()
+                if not {"writer", "reader"} & set(server._thread_handles):
+                    break
+                time.sleep(0.05)
+            assert not {"writer", "reader"} & set(server._thread_handles)
+    finally:
+        server.close()
+
+
 def _etw_available() -> bool:
     import importlib.util
 

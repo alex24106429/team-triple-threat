@@ -202,7 +202,7 @@ def test_pipe_server_tracks_totals_for_late_clients(tmp_path):
 def test_create_token_file_regenerates_and_removes(tmp_path):
     from sigmatch.ipc import create_token_file
 
-    token_path = tmp_path / "gui.secret"
+    token_path = tmp_path / "sub" / "gui.secret"
     first, first_path = create_token_file(token_path, logging.getLogger("ipc-test"))
     second, second_path = create_token_file(token_path, logging.getLogger("ipc-test"))
     assert first_path == second_path == token_path
@@ -219,7 +219,7 @@ def test_create_token_file_regenerates_and_removes(tmp_path):
 def test_windows_pipe_server_binds_with_hardened_descriptor(tmp_path):
     from sigmatch.ipc import PipeServer
 
-    token_path = tmp_path / "gui.secret"
+    token_path = tmp_path / "sub" / "gui.secret"
     server = PipeServer(
         pipe_name=r"\\.\pipe\sigmatch-ipc-" + uuid.uuid4().hex,
         allow_dev_gui=True,

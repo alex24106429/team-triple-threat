@@ -58,7 +58,7 @@ ERROR_INSUFFICIENT_BUFFER = 122
 ERROR_ALREADY_EXISTS = 183
 THREAD_TERMINATE = 0x0001
 GENERIC_WRITE = 0x40000000
-CREATE_ALWAYS = 2
+CREATE_NEW = 1
 FILE_ATTRIBUTE_NORMAL = 0x80
 DACL_SECURITY_INFORMATION = 0x00000004
 
@@ -955,7 +955,11 @@ def create_token_file(path: str | Path, logger: logging.Logger) -> tuple[str, Pa
     descriptor = None
     try:
         attributes, descriptor = _security_attributes()
-        directory = str(token_path.parent)
+        # Create missing ancestors first: CreateDirectoryW only creates one
+        # level, and --gui-token-path may point below a new directory tree.
+        token_path.parent.parent.mkdir(parents=True, exist_ok=True)
+        directory_path = token_path.parent
+        directory = str(directory_path)
         ctypes.set_last_error(0)
         if not kernel32.CreateDirectoryW(directory, ctypes.byref(attributes)):
             error = ctypes.get_last_error()
@@ -968,7 +972,8 @@ def create_token_file(path: str | Path, logger: logging.Logger) -> tuple[str, Pa
                 return token, None
             # Tighten an existing directory as well; the file ACL below is the
             # primary protection, but this closes the inherited-permissions gap.
-            if not advapi32.SetFileSecurityW(
+            # Never tighten a drive root (for example C:\gui.secret).
+            if directory_path.parent != directory_path and not advapi32.SetFileSecurityW(
                 directory, DACL_SECURITY_INFORMATION, descriptor
             ):
                 logger.debug(
@@ -976,7 +981,9 @@ def create_token_file(path: str | Path, logger: logging.Logger) -> tuple[str, Pa
                     directory,
                     ctypes.get_last_error(),
                 )
-        # Remove a pre-existing file so CreateFileW applies our DACL at creation.
+        # Delete a stale file, then CREATE_NEW.  If deletion failed because
+        # another process still holds the file, CreateFileW fails safely rather
+        # than reusing an existing untrusted DACL.
         kernel32.DeleteFileW(str(token_path))
         ctypes.set_last_error(0)
         handle = kernel32.CreateFileW(
@@ -984,7 +991,7 @@ def create_token_file(path: str | Path, logger: logging.Logger) -> tuple[str, Pa
             GENERIC_WRITE,
             0,
             ctypes.byref(attributes),
-            CREATE_ALWAYS,
+            CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
             None,
         )
@@ -1049,6 +1056,8 @@ class PipeServer:
         self.logger = logger or logging.getLogger("sigmatch.ipc")
         self._enabled = bool(enabled) and sys.platform == "win32"
         self._queue = BoundedEventQueue(queue_size)
+        # Retained for configuration compatibility; only one pipe instance is
+        # created and reused sequentially (see _create_pipe_handle).
         self._max_instances = max(1, min(254, int(max_instances)))
         self._connected = threading.Event()
         self._stop = threading.Event()
@@ -1141,29 +1150,53 @@ class PipeServer:
 
     def close(self) -> None:
         self._stop.set()
-        # CancelSynchronousIo (not CancelIoEx) is what interrupts the blocking
-        # ConnectNamedPipe/WriteFile calls on these non-overlapped handles.
+        # Wake the writer immediately; it may be waiting on the queue.
+        self._queue.clear()
+        current = threading.current_thread()
+        threads = [
+            thread
+            for thread in list(self._threads)
+            + [self._writer_thread, self._reader_thread]
+            if thread is not None and thread is not current
+        ]
+        # CancelSynchronousIo only interrupts I/O already in flight.  Retry it
+        # while the workers unwind; closing the pipe handle before they exit can
+        # block CloseHandle behind a synchronous ConnectNamedPipe/WriteFile.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            self._cancel_synchronous_io()
+            alive = [thread for thread in threads if thread.is_alive()]
+            if not alive:
+                break
+            for thread in alive:
+                thread.join(timeout=0.02)
         self._cancel_synchronous_io()
-        self._close_pipe_handle(self._listener)
-        self._close_pipe_handle(self._connected_handle)
-        self._close_pipe_handle(self._anchor)
+        if any(thread.is_alive() for thread in threads):
+            # Last-resort fallback only: close the pipe handles and give the
+            # workers one final short join window.
+            self._close_pipe_handle(self._listener)
+            self._close_pipe_handle(self._connected_handle)
+            self._close_pipe_handle(self._anchor)
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=0.5)
+        self._close_thread_handles()
+        accept_alive = any(
+            thread.name == "sigmatch-pipe-accept" and thread.is_alive()
+            for thread in self._threads
+        )
         self._listener = None
         self._connected_handle = None
         self._anchor = None
         self._connected.clear()
         self._queue.clear()
-        current = threading.current_thread()
-        for thread in list(self._threads) + [
-            self._writer_thread,
-            self._reader_thread,
-        ]:
-            if thread is None or thread is current:
-                continue
-            thread.join(timeout=3.0)
         self._threads.clear()
         self._writer_thread = None
         self._reader_thread = None
-        self._free_security_descriptor()
+        if not accept_alive:
+            # The accept loop's finally also frees it; leave it alone if a
+            # pathological timeout left that thread still running.
+            self._free_security_descriptor()
         if self._token_path is not None:
             try:
                 self._token_path.unlink()
@@ -1174,19 +1207,34 @@ class PipeServer:
 
     # -- server internals --------------------------------------------------
 
-    def _register_thread(self, name: str) -> None:
+    def _register_thread(self, name: str) -> Any:
         if self._stop.is_set():
-            return
+            return None
         try:
             api = _win32_api()
             kernel32 = api["kernel32"]
             thread_id = kernel32.GetCurrentThreadId()
             handle = kernel32.OpenThread(THREAD_TERMINATE, False, thread_id)
-            if handle:
-                with self._thread_handle_lock:
-                    self._thread_handles[name] = handle
+            if not handle:
+                return None
+            with self._thread_handle_lock:
+                previous = self._thread_handles.get(name)
+                self._thread_handles[name] = handle
+            if previous and previous != handle:
+                _close_handle(previous)
+            return handle
         except Exception:
-            pass
+            return None
+
+    def _unregister_thread(self, name: str, handle: Any) -> None:
+        if not handle:
+            return
+        with self._thread_handle_lock:
+            if self._thread_handles.get(name) == handle:
+                self._thread_handles.pop(name, None)
+            else:
+                return
+        _close_handle(handle)
 
     def _cancel_synchronous_io(self) -> None:
         try:
@@ -1196,12 +1244,17 @@ class PipeServer:
             return
         with self._thread_handle_lock:
             handles = list(self._thread_handles.values())
-            self._thread_handles.clear()
         for handle in handles:
             try:
                 kernel32.CancelSynchronousIo(handle)
             except Exception:
                 pass
+
+    def _close_thread_handles(self) -> None:
+        with self._thread_handle_lock:
+            handles = list(self._thread_handles.values())
+            self._thread_handles.clear()
+        for handle in handles:
             _close_handle(handle)
 
     def _close_pipe_handle(self, handle: Any) -> None:
@@ -1243,7 +1296,9 @@ class PipeServer:
             self.pipe_name,
             open_mode,
             pipe_mode,
-            self._max_instances,
+            # Only one instance is created and reused sequentially; a second
+            # concurrent client gets ERROR_PIPE_BUSY.
+            1,
             64 * 1024,
             64 * 1024,
             0,
@@ -1268,7 +1323,7 @@ class PipeServer:
         return handle
 
     def _accept_loop(self) -> None:
-        self._register_thread("accept")
+        thread_handle = self._register_thread("accept")
         attributes = None
         descriptor = None
         handle = None
@@ -1293,10 +1348,6 @@ class PipeServer:
                     except Exception:
                         pass
                     continue
-                if self._connected.is_set():
-                    self.logger.debug("rejecting a second GUI connection")
-                    self._disconnect(handle)
-                    continue
                 try:
                     self._authenticate(handle)
                 except Exception as exc:
@@ -1311,6 +1362,7 @@ class PipeServer:
             self._anchor = None
             self._close_pipe_handle(handle)
             self._free_security_descriptor()
+            self._unregister_thread("accept", thread_handle)
 
     def _wait_for_client(self, handle: Any) -> bool:
         api = _win32_api()
@@ -1422,54 +1474,60 @@ class PipeServer:
             self._reader_thread = None
 
     def _writer_loop(self, handle: Any) -> None:
-        self._register_thread("writer")
-        while not self._stop.is_set() and not self._client_done.is_set():
-            message = self._queue.get(timeout=0.2)
-            if message is None:
-                continue
-            try:
-                self._write_all(handle, encode_message(message))
-            except Exception as exc:
-                self.logger.debug("named-pipe write failed: %s", exc)
-                self._client_done.set()
-                return
+        thread_handle = self._register_thread("writer")
+        try:
+            while not self._stop.is_set() and not self._client_done.is_set():
+                message = self._queue.get(timeout=0.2)
+                if message is None:
+                    continue
+                try:
+                    self._write_all(handle, encode_message(message))
+                except Exception as exc:
+                    self.logger.debug("named-pipe write failed: %s", exc)
+                    self._client_done.set()
+                    return
+        finally:
+            self._unregister_thread("writer", thread_handle)
 
     def _reader_loop(self, handle: Any) -> None:
-        self._register_thread("reader")
+        thread_handle = self._register_thread("reader")
         api = _win32_api()
         wintypes = api["wintypes"]
         kernel32 = api["kernel32"]
         buffer = ctypes.create_string_buffer(64 * 1024)
         decoder = MessageBuffer()
-        # Poll with PeekNamedPipe instead of holding a blocking ReadFile on the
-        # same synchronous handle the writer thread uses.  A pending synchronous
-        # read can block WriteFile on some Windows versions, which would stall
-        # the event stream even though the GUI is healthy.
-        while not self._stop.is_set() and not self._client_done.is_set():
-            available = wintypes.DWORD()
-            if not kernel32.PeekNamedPipe(
-                handle, None, 0, None, ctypes.byref(available), None
-            ):
-                self._client_done.set()
-                return
-            if not available.value:
-                time.sleep(0.02)
-                continue
-            read = wintypes.DWORD()
-            if not kernel32.ReadFile(
-                handle, buffer, len(buffer), ctypes.byref(read), None
-            ):
-                self._client_done.set()
-                return
-            if read.value == 0:
-                self._client_done.set()
-                return
-            for message in decoder.feed(buffer.raw[: read.value]):
-                if is_retry_message(message) and self.on_retry is not None:
-                    try:
-                        self.on_retry()
-                    except Exception:
-                        self.logger.exception("retry callback failed")
+        try:
+            # Poll with PeekNamedPipe instead of holding a blocking ReadFile on
+            # the same synchronous handle the writer thread uses.  A pending
+            # synchronous read can block WriteFile on some Windows versions,
+            # which would stall the event stream even though the GUI is healthy.
+            while not self._stop.is_set() and not self._client_done.is_set():
+                available = wintypes.DWORD()
+                if not kernel32.PeekNamedPipe(
+                    handle, None, 0, None, ctypes.byref(available), None
+                ):
+                    self._client_done.set()
+                    return
+                if not available.value:
+                    time.sleep(0.02)
+                    continue
+                read = wintypes.DWORD()
+                if not kernel32.ReadFile(
+                    handle, buffer, len(buffer), ctypes.byref(read), None
+                ):
+                    self._client_done.set()
+                    return
+                if read.value == 0:
+                    self._client_done.set()
+                    return
+                for message in decoder.feed(buffer.raw[: read.value]):
+                    if is_retry_message(message) and self.on_retry is not None:
+                        try:
+                            self.on_retry()
+                        except Exception:
+                            self.logger.exception("retry callback failed")
+        finally:
+            self._unregister_thread("reader", thread_handle)
 
     def _write_all(self, handle: Any, data: bytes) -> None:
         api = _win32_api()
