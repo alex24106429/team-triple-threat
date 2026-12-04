@@ -1,0 +1,51 @@
+name: SigmaHQ Compatibility
+
+on:
+  schedule:
+    # Weekly on Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      sigma_ref:
+        description: "SigmaHQ/sigma branch or tag"
+        default: "master"
+        required: false
+
+defaults:
+  run:
+    working-directory: sigmatch
+
+jobs:
+  validate-sigmahq:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout SigmaHQ rules
+        uses: actions/checkout@v4
+        with:
+          repository: SigmaHQ/sigma
+          ref: ${{ inputs.sigma_ref || 'master' }}
+          path: sigma
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install engine dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PyYAML>=6.0" "pytest>=8.0"
+
+      - name: Run real-SigmaHQ unit tests
+        run: python -m pytest tests/test_rules.py -v
+
+      - name: Validate all SigmaHQ collections
+        run: python -m sigmatch validate --rules "${{ github.workspace }}/sigma" --all-rule-sets
+
+      - name: Test build_sysmon_ruleset.py and validate trimmed output
+        run: |
+          python tools/build_sysmon_ruleset.py --sigma-root "${{ github.workspace }}/sigma" --out "${{ runner.temp }}/trimmed-sigma"
+          python -m sigmatch validate --rules "${{ runner.temp }}/trimmed-sigma" --all-rule-sets

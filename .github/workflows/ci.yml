@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: sigmatch
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.9", "3.12", "3.13", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libopengl0 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -v
+
+      - name: Validate bundled test rules and CLI entry points
+        run: |
+          python -m sigmatch --version
+          python -m sigmatch validate --rules tests/live_rules --verbose
+
+  isolation:
+    name: Boundary Isolation (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [engine-without-pyqt6, gui-without-engine]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Linux Qt runtime libraries
+        if: matrix.target == 'gui-without-engine'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libopengl0 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+
+      - name: Test engine/service without PyQt6
+        if: matrix.target == 'engine-without-pyqt6'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PyYAML>=6.0" "pytest>=8.0"
+          python -m pytest --ignore=tests/gui -v
+
+      - name: Test GUI without PyYAML, pyetwkit, pywin32, or sigmatch imports
+        if: matrix.target == 'gui-without-engine'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PyQt6>=6.7" "pytest>=8.0"
+          python -c "
+          import sys
+          import sigmatch_gui
+          import sigmatch_gui.app
+          import sigmatch_gui.client
+          import sigmatch_gui.models
+          import sigmatch_gui.render
+          import sigmatch_gui.window
+          forbidden = [
+              m for m in sys.modules
+              if m == 'sigmatch' or m.startswith(('sigmatch.', 'yaml', 'pyetwkit', 'win32'))
+          ]
+          assert not forbidden, f'Forbidden imports in sigmatch_gui: {forbidden}'
+          "
+          # Exclude the 3 tests in test_gui.py that spin up sigmatch.ipc.PipeServer directly.
+          python -m pytest tests/gui/test_gui.py -v \
+            -k "not test_service_rejects_wrong_gui_image and not test_pipe_server_releases_worker_thread_handles and not test_live_window_end_to_end"
+
+  static-checks:
+    name: Syntax, Lint & Version Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Compile check and critical lint rules
+        run: |
+          python -m compileall -q sigmatch sigmatch_gui tests tools sigmatch_gui.py sigmatch_service.py
+          python -m pip install --upgrade pip
+          python -m pip install ruff
+          ruff check --select E9,F sigmatch sigmatch_gui tests tools sigmatch_gui.py sigmatch_service.py
+
+      - name: Verify sigmatch and sigmatch_gui versions match
+        run: |
+          python -c "
+          import sigmatch, sigmatch_gui
+          assert sigmatch.__version__ == sigmatch_gui.__version__, (
+              f'Version mismatch: {sigmatch.__version__!r} vs {sigmatch_gui.__version__!r}'
+          )
+          "
