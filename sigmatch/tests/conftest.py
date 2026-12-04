@@ -4,8 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from sigmatch.rules import load_rules
-
 
 @pytest.fixture(scope="session")
 def sigma_rules_path() -> Path:
@@ -22,4 +20,8 @@ def sigma_rules_path() -> Path:
 
 @pytest.fixture(scope="session")
 def real_sigma_result(sigma_rules_path: Path):
+    # Import lazily so GUI-only test runs (which intentionally lack PyYAML and
+    # the sigmatch engine) can load this conftest without importing the engine.
+    from sigmatch.rules import load_rules
+
     return load_rules([sigma_rules_path])
