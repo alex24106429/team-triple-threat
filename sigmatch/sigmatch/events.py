@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Mapping
 
 SYSMON_CHANNEL = "Microsoft-Windows-Sysmon/Operational"
@@ -31,7 +31,6 @@ class SysmonEvent:
     channel: str = SYSMON_CHANNEL
     provider: str = SYSMON_PROVIDER
     computer: str = ""
-    raw_xml: str | None = None
     lookup: dict[str, str] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -81,22 +80,6 @@ _BARE_GUID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 
-# Fields sigmatch synthesises for the EventLog XML form.  Rendered XML recreates
-# them from the SysmonEvent instead of emitting them as EventData.
-SYNTHETIC_FIELDS = frozenset(
-    {
-        "EventID",
-        "EventRecordID",
-        "Channel",
-        "Provider_Name",
-        "ProviderName",
-        "Computer",
-        "TimeCreated",
-        "Security_UserID",
-    }
-)
-
-
 def normalize_etw_value(name: str, value: Any) -> str:
     """Convert one TDH-decoded ETW property into the EventLog XML string form."""
 
@@ -142,7 +125,6 @@ def event_from_etw(
         channel=channel or SYSMON_CHANNEL,
         provider=provider or SYSMON_PROVIDER,
         computer=computer,
-        raw_xml=None,
     )
     event.add_field("EventID", event.event_id, overwrite=True)
     event.add_field("Channel", event.channel, overwrite=True)
@@ -158,40 +140,3 @@ def event_from_etw(
         )
     return event
 
-
-def render_event_xml(event: SysmonEvent) -> str:
-    """Render a compact EventLog-style XML document for *event*.
-
-    ETW events have no source XML, so the desktop UI reconstructs one from the
-    decoded fields (same shape as ``Get-WinEvent -ToXml()``).
-    """
-
-    from xml.sax.saxutils import escape, quoteattr
-
-    stamp = ""
-    if event.timestamp is not None:
-        utc = event.timestamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f0Z")
-        stamp = f"<TimeCreated SystemTime={quoteattr(utc)}/>"
-    record = (
-        f"<EventRecordID>{event.record_id}</EventRecordID>"
-        if event.record_id is not None
-        else ""
-    )
-    parts = [
-        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>",
-        "<System>",
-        f"<Provider Name={quoteattr(event.provider)}/>",
-        f"<EventID>{event.event_id}</EventID>",
-        record,
-        stamp,
-        f"<Channel>{escape(event.channel)}</Channel>",
-        f"<Computer>{escape(event.computer)}</Computer>",
-        "</System>",
-        "<EventData>",
-    ]
-    for name, value in event.data.items():
-        if name in SYNTHETIC_FIELDS:
-            continue
-        parts.append(f"<Data Name={quoteattr(name)}>{escape(value)}</Data>")
-    parts += ["</EventData>", "</Event>"]
-    return "".join(parts)

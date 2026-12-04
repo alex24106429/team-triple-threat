@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 
-from sigmatch.service import main
+from sigmatch.windows_service import main
 
 
 if __name__ == "__main__":

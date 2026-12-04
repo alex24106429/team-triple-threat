@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 from sigmatch.events import (
     event_from_etw,
     normalize_etw_value,
-    render_event_xml,
 )
+from sigmatch_gui.render import render_event_xml
 from sigmatch.rules import RuleSet, load_rules
 
 TS = datetime(2026, 11, 26, 14, 2, 56, 563292, tzinfo=timezone.utc)

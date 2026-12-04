@@ -13,7 +13,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -90,15 +90,14 @@ class Rule:
     id: str
     level: str
     status: str
+    category: str
     description: str
-    author: str
     tags: tuple[str, ...]
     references: tuple[str, ...]
     path: str
     event_ids: frozenset[int]
     selections: Mapping[str, SelectionGroup]
     condition: ConditionNode
-    raw: Mapping[str, Any]
 
     def matches(self, fields: Mapping[str, str]) -> bool:
         cache: dict[str, bool] = {}
@@ -416,7 +415,7 @@ def _iter_rule_file_records(
             yield record
 
 
-def discover_rule_records(
+def _discover_rule_records(
     paths: Sequence[str | Path], progress: callable | None = None
 ) -> list[_RuleFile]:
     """Discover rule files once, reporting each file through *progress*."""
@@ -458,7 +457,7 @@ def _read_rule_file_texts(
 # Compiled rule cache
 # ---------------------------------------------------------------------------
 
-_CACHE_FORMAT = "sigmatch-rule-cache-v3"
+_CACHE_FORMAT = "sigmatch-rule-cache-v4"
 _CACHE_MODULES = ("rules.py", "matchers.py", "condition.py")
 _CACHE_KEEP = 16
 
@@ -604,26 +603,39 @@ def load_rules(
     *,
     min_level: str | None = None,
     statuses: Sequence[str] | None = None,
-    progress: callable | None = None,
+    progress: Callable[[str, int, int, str], None] | None = None,
     use_cache: bool = True,
 ) -> LoadResult:
     """Discover and load every Sysmon-applicable rule under *paths*.
 
-    Compiled results are cached under the user's cache directory and validated
-    with the rule files' size and nanosecond modification time.  Set
-    ``use_cache=False`` (or ``SIGMATCH_RULE_CACHE=0``) to bypass the cache.
+    *progress* receives ``(stage, current, total, path)`` where stage is
+    ``"discovering"`` or ``"loading"``.  Compiled results are cached under the
+    user's cache directory and validated with the rule files' size and
+    nanosecond modification time.  Set ``use_cache=False`` (or
+    ``SIGMATCH_RULE_CACHE=0``) to bypass the cache.
     """
 
-    return load_rule_records(
-        discover_rule_records(paths),
+    def on_discover(current: int, path: Path) -> None:
+        if progress is not None:
+            progress("discovering", current, 0, str(path))
+
+    records = _discover_rule_records(paths, progress=on_discover)
+    total = len(records)
+
+    def on_load(current: int, path: Path) -> None:
+        if progress is not None:
+            progress("loading", current, total, str(path))
+
+    return _load_rule_records(
+        records,
         min_level=min_level,
         statuses=statuses,
-        progress=progress,
+        progress=on_load,
         use_cache=use_cache,
     )
 
 
-def load_rule_records(
+def _load_rule_records(
     records: Sequence[_RuleFile],
     *,
     min_level: str | None = None,
@@ -631,7 +643,7 @@ def load_rule_records(
     progress: callable | None = None,
     use_cache: bool = True,
 ) -> LoadResult:
-    """Compile already-discovered rule *records* (see :func:`discover_rule_records`)."""
+    """Compile already-discovered rule *records*."""
 
     result = LoadResult()
     seen_ids: set[str] = set()
@@ -711,20 +723,24 @@ def load_rule_records(
                     continue
                 seen_ids.add(rule_id)
 
+            category = str(
+                logsource.get("category")
+                or logsource.get("service")
+                or "generic"
+            ).strip().lower()
             rule = Rule(
                 title=str(document.get("title") or path.stem),
                 id=rule_id or str(path),
                 level=str(document.get("level") or "informational"),
                 status=status,
+                category=category,
                 description=str(document.get("description") or ""),
-                author=str(document.get("author") or ""),
                 tags=tuple(str(tag) for tag in (document.get("tags") or [])),
                 references=tuple(str(ref) for ref in (document.get("references") or [])),
                 path=str(path),
                 event_ids=event_ids,
                 selections=selections,
                 condition=compiled_condition,
-                raw=document,
             )
             result.rules.append(rule)
             result.skipped[f"loaded:{mapping_reason}"] += 1
@@ -768,10 +784,4 @@ def expand_rule_paths(paths: Sequence[str | Path], *, all_rule_sets: bool = Fals
         else:
             expanded.append(path)
     return expanded
-
-
-def rule_category(rule: Rule) -> str:
-    logsource = rule.raw.get("logsource") or {}
-    return str(logsource.get("category") or logsource.get("service") or "generic")
-
 

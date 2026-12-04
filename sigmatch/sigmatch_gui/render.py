@@ -1,38 +1,10 @@
-"""Alert formatting and notification helpers shared by the CLI, GUI and service.
-
-Keeping the text/JSON representation here means the headless Windows service
-emits exactly the same alerts as ``sigmatch live`` and the desktop UI.
-"""
+"""Display formatting for Sysmon events (GUI-only, no rule engine imports)."""
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass
-from typing import Iterable, Sequence
-
-from .events import SysmonEvent
-from .rules import LEVELS, Rule
-
-TEXT_FIELDS = (
-    "Image",
-    "CommandLine",
-    "ParentImage",
-    "ParentCommandLine",
-    "TargetFilename",
-    "TargetObject",
-    "Details",
-    "NewName",
-    "DestinationIp",
-    "DestinationPort",
-    "DestinationHostname",
-    "QueryName",
-    "PipeName",
-    "SourceImage",
-    "TargetImage",
-    "GrantedAccess",
-    "User",
-    "State",
-)
+from datetime import timezone
+from typing import Any
+from xml.sax.saxutils import escape, quoteattr
 
 EVENT_NAMES = {
     1: "Process Create",
@@ -67,12 +39,27 @@ EVENT_NAMES = {
     255: "Sysmon Error",
 }
 
+# Fields sigmatch synthesises for the EventLog XML form.  Rendered XML recreates
+# them from the event instead of emitting them as EventData.
+SYNTHETIC_FIELDS = frozenset(
+    {
+        "EventID",
+        "EventRecordID",
+        "Channel",
+        "Provider_Name",
+        "ProviderName",
+        "Computer",
+        "TimeCreated",
+        "Security_UserID",
+    }
+)
+
 
 def event_type_name(event_id: int) -> str:
     return EVENT_NAMES.get(event_id, f"Event {event_id}")
 
 
-def _field(event: SysmonEvent, name: str) -> str:
+def _field(event: Any, name: str) -> str:
     value = event.get(name)
     return value.strip() if value else ""
 
@@ -81,7 +68,7 @@ def _join(*parts: str) -> str:
     return "  ".join(part for part in parts if part)
 
 
-def event_summary(event: SysmonEvent) -> str:
+def event_summary(event: Any) -> str:
     """Return a compact, human-readable summary of a Sysmon event."""
 
     eid = event.event_id
@@ -174,112 +161,46 @@ def event_summary(event: SysmonEvent) -> str:
     return summary or "(no event data)"
 
 
-def format_text(rule: Rule, event: SysmonEvent) -> str:
-    """Format one rule match as the single-line alert used by the CLI."""
+def render_event_xml(event: Any) -> str:
+    """Render a compact EventLog-style XML document for *event*.
 
-    timestamp = (
-        event.timestamp.strftime("%Y-%m-%d %H:%M:%S") if event.timestamp else "-"
+    ETW events have no source XML, so the desktop UI reconstructs one from the
+    decoded fields (same shape as ``Get-WinEvent -ToXml()``).
+    """
+
+    stamp = ""
+    if event.timestamp is not None:
+        utc = event.timestamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f0Z")
+        stamp = f"<TimeCreated SystemTime={quoteattr(utc)}/>"
+    record = (
+        f"<EventRecordID>{event.record_id}</EventRecordID>"
+        if event.record_id is not None
+        else ""
     )
     parts = [
-        f"[{timestamp}]",
-        f"{rule.level.upper():<13}",
-        f"{rule.title}",
-        f"(event={event.event_id}",
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>",
+        "<System>",
+        f"<Provider Name={quoteattr(event.provider)}/>",
+        f"<EventID>{event.event_id}</EventID>",
+        record,
+        stamp,
+        f"<Channel>{escape(event.channel)}</Channel>",
+        f"<Computer>{escape(event.computer)}</Computer>",
+        "</System>",
+        "<EventData>",
     ]
-    if event.record_id is not None:
-        parts[-1] += f" record={event.record_id}"
-    parts[-1] += ")"
-    extras: list[str] = []
-    for name in TEXT_FIELDS:
-        value = event.get(name)
-        if value:
-            extras.append(f"{name}={value}")
-    if extras:
-        parts.append(" ".join(extras))
-    parts.append(f"[rule={rule.id}]")
-    return " ".join(parts)
+    for name, value in event.data.items():
+        if name in SYNTHETIC_FIELDS:
+            continue
+        parts.append(f"<Data Name={quoteattr(name)}>{escape(value)}</Data>")
+    parts += ["</EventData>", "</Event>"]
+    return "".join(parts)
 
 
-def alert_json(rule: Rule, event: SysmonEvent) -> str:
-    """Format one rule match as a single JSONL alert line."""
-
-    payload = {
-        "timestamp": event.timestamp.isoformat() if event.timestamp else None,
-        "event": event.to_output(),
-        "rule": {
-            "title": rule.title,
-            "id": rule.id,
-            "level": rule.level,
-            "status": rule.status,
-            "path": rule.path,
-            "tags": list(rule.tags),
-        },
-    }
-    return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
-
-
-def rules_by_severity(rules: Iterable[Rule]) -> list[Rule]:
-    return sorted(
-        rules,
-        key=lambda rule: (-LEVELS.get(rule.level.lower(), 0), rule.title.casefold()),
-    )
-
-
-def severity_rank(level: str | None) -> int:
-    return LEVELS.get((level or "").lower(), -1)
-
-
-def _notification_threshold(min_level: str) -> int:
-    level = min_level.strip().lower()
-    if level in {"", "off", "none", "disabled"}:
-        return 10_000
-    return LEVELS.get(level, LEVELS["high"])
-
-
-@dataclass(frozen=True)
-class Notification:
-    title: str
-    message: str
-    critical: bool
-
-
-def notification_payload(
-    rules: Sequence[Rule],
-    event: SysmonEvent,
-    min_level: str = "high",
-) -> Notification | None:
-    """Build one aggregated desktop notification for an event's matches."""
-
-    threshold = _notification_threshold(min_level)
-    relevant = [
-        rule
-        for rule in rules
-        if LEVELS.get(rule.level.lower(), 0) >= threshold
-    ]
-    if not relevant:
-        return None
-
-    relevant = rules_by_severity(relevant)
-    top_level = relevant[0].level.lower()
-    critical = top_level == "critical"
-    if critical:
-        title = "sigmatch - Critical Sigma match"
-    elif top_level == "high":
-        title = "sigmatch - High severity Sigma match"
-    else:
-        title = f"sigmatch - {top_level.title()} severity Sigma match"
-
-    rule_titles = [rule.title for rule in relevant[:3]]
-    if len(relevant) > 3:
-        rule_titles.append(f"+{len(relevant) - 3} more")
-    summary = " ".join(event_summary(event).splitlines())
-    message_parts = [
-        " | ".join(rule_titles),
-        f"Event {event.event_id} - {event_type_name(event.event_id)}: {summary}",
-    ]
-    if event.computer:
-        message_parts.append(f"Computer: {event.computer}")
-    message = "\n".join(message_parts)
-    if len(message) > 900:
-        message = message[:897] + "..."
-    return Notification(title=title, message=message, critical=critical)
+__all__ = [
+    "EVENT_NAMES",
+    "SYNTHETIC_FIELDS",
+    "event_summary",
+    "event_type_name",
+    "render_event_xml",
+]

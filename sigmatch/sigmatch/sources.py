@@ -8,17 +8,14 @@ while ETW delivers them as Sysmon writes them (~13 ms measured).
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Protocol, runtime_checkable
 
-from .bootstrap import (
-    BootstrapError,
-    ensure_pyetwkit,
-    ensure_sysmon,
-)
 from .events import (
     SYSMON_CHANNEL,
     SYSMON_PROVIDER,
@@ -29,6 +26,17 @@ from .events import (
 
 class SourceError(Exception):
     """Raised when an event source cannot be opened or read."""
+
+
+@runtime_checkable
+class EventSource(Protocol):
+    """Minimal event source contract used by :class:`sigmatch.monitor.Monitor`."""
+
+    def start(self, on_subscribe: Callable[[], None] | None = None) -> None: ...
+
+    def __iter__(self) -> Iterator[SysmonEvent]: ...
+
+    def close(self) -> None: ...
 
 
 SYSMON_PROVIDER_GUID = "{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"
@@ -46,9 +54,94 @@ ETW_POLL_INTERVAL = 0.001
 
 def _etw_types():
     try:
-        return ensure_pyetwkit()
-    except BootstrapError as exc:  # pragma: no cover - Windows-only dependency
-        raise SourceError(str(exc)) from exc
+        from pyetwkit._core import EtwProvider, EtwSession  # type: ignore
+    except ImportError as exc:  # pragma: no cover - Windows-only dependency
+        raise SourceError(
+            "pyetwkit is required for live Sysmon events. Install it with "
+            "'python -m pip install pyetwkit' and restart sigmatch."
+        ) from exc
+    return EtwSession, EtwProvider
+
+
+def ensure_sysmon_service() -> None:
+    """Start an already-installed Sysmon service, or fail with instructions.
+
+    sigmatch no longer downloads or installs Sysmon at runtime: doing that
+    inside ``SvcDoRun`` risks Windows SCM startup timeouts.  This check is
+    intentionally small and only starts a service that is already present.
+    """
+
+    if sys.platform != "win32":
+        raise SourceError("live Sysmon events are only available on Windows")
+
+    names = ("Sysmon64", "Sysmon")
+    try:
+        import win32service
+        import win32serviceutil
+    except ImportError:
+        # pywin32 is optional for foreground use; fall back to sc.exe.
+        for name in names:
+            try:
+                query = subprocess.run(
+                    ["sc", "query", name],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if query.returncode != 0:
+                continue
+            if "RUNNING" in query.stdout.upper() or re.search(
+                r"STATE\s*:\s*4\b", query.stdout, re.IGNORECASE
+            ):
+                return
+            try:
+                start = subprocess.run(
+                    ["sc", "start", name],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if start.returncode == 0:
+                return
+        raise SourceError(
+            "Sysmon is not installed or its service (Sysmon64/Sysmon) is not "
+            "running. Install Sysmon from Sysinternals and start the service, "
+            "then retry. See config/sysmon-sigmatch.xml for a sample "
+            "configuration."
+        )
+
+    for name in names:
+        try:
+            status = win32serviceutil.QueryServiceStatus(name)
+        except Exception:
+            continue
+        if int(status[1]) == win32service.SERVICE_RUNNING:
+            return
+        try:
+            win32serviceutil.StartService(name)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                status = win32serviceutil.QueryServiceStatus(name)
+                if int(status[1]) == win32service.SERVICE_RUNNING:
+                    return
+                time.sleep(0.25)
+        except Exception as exc:
+            raise SourceError(
+                f"the Sysmon service {name!r} is installed but could not be "
+                f"started ({type(exc).__name__}: {exc}). Start it manually and "
+                "retry."
+            ) from exc
+    raise SourceError(
+        "Sysmon is not installed or its service (Sysmon64/Sysmon) is not "
+        "running. Install Sysmon from Sysinternals and start the service, then "
+        "retry. See config/sysmon-sigmatch.xml for a sample configuration."
+    )
 
 
 class EtwSource:
@@ -87,6 +180,10 @@ class EtwSource:
     def start(self, on_subscribe: Callable[[], None] | None = None) -> None:
         """Create the trace session and enable the Sysmon provider on it."""
 
+        if self._session is not None:
+            if on_subscribe is not None:
+                on_subscribe()
+            return
         if sys.platform != "win32":
             raise SourceError("live Sysmon events are only available on Windows")
         if self._channel.casefold() != SYSMON_CHANNEL.casefold():
@@ -94,10 +191,7 @@ class EtwSource:
                 f"live ETW consumption only supports {SYSMON_CHANNEL!r}, "
                 f"not {self._channel!r}"
             )
-        try:
-            ensure_sysmon(self._channel)
-        except BootstrapError as exc:
-            raise SourceError(str(exc)) from exc
+        ensure_sysmon_service()
 
         etw_session, etw_provider = _etw_types()
         self._computer = os.environ.get("COMPUTERNAME", "")

@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sigmatch.rules import (  # noqa: E402
     LoadResult,
     _event_ids_for_rule,
-    _iter_rule_files,
+    _iter_rule_file_records,
     _iter_yaml_documents,
     expand_rule_paths,
     load_rules,
@@ -105,7 +105,7 @@ def build(sigma_root: Path, out_dir: Path, collections: Sequence[str]) -> dict[s
 
     all_files = set()
     for path in expanded:
-        all_files.update(p.resolve() for p in _iter_rule_files([path]))
+        all_files.update(record.path.resolve() for record in _iter_rule_file_records([path]))
 
     if out_dir.exists():
         shutil.rmtree(out_dir)

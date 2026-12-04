@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from sigmatch.gui import main
+from sigmatch_gui.app import main
 
 
 if __name__ == "__main__":

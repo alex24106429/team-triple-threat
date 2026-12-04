@@ -1,25 +1,38 @@
-"""Command-line interface for sigmatch."""
+"""Command-line interface for sigmatch.
+
+Commands:
+
+* ``sigmatch validate`` - compile rules and report statistics/errors.
+* ``sigmatch run`` - run the exact service :class:`~sigmatch.monitor.Monitor`
+  loop in the foreground (ETW + rules + sinks + named-pipe IPC).
+* ``sigmatch service ...`` - install/control the headless Windows service.
+"""
 
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
-import time
-from collections import Counter
-from typing import Iterable, Sequence
+from pathlib import Path
+from typing import Sequence
 
 from . import __version__
-from .alerts import alert_json as _alert_json
-from .alerts import format_text as _format_text
-from .events import SYSMON_CHANNEL, SysmonEvent
+from .config import (
+    ServiceConfig,
+    default_gui_token_path,
+    normalize_config_paths,
+)
+from .events import SYSMON_CHANNEL
+from .ipc import DEFAULT_PIPE_NAME, PipeServer
+from .monitor import Monitor, MonitorStats
 from .rules import (
     LoadResult,
-    Rule,
     RuleSet,
     default_rule_paths,
     expand_rule_paths,
     load_rules,
 )
+from .sinks import JsonlSink, JsonTextSink, TextSink
 from .sources import EtwSource, SourceError
 
 
@@ -178,24 +191,6 @@ def _build_service_parser(
         help="Do not write alerts to the Windows Application event log.",
     )
     install.add_argument(
-        "--notify-level",
-        choices=["critical", "high", "medium", "low", "informational", "off"],
-        default="high",
-        help="Minimum level for an interactive desktop notification (default: high).",
-    )
-    install.add_argument(
-        "--notify-cooldown",
-        type=float,
-        default=2.0,
-        metavar="SECONDS",
-        help="Minimum seconds between desktop notifications (default: 2).",
-    )
-    install.add_argument(
-        "--no-notify",
-        action="store_true",
-        help="Disable interactive desktop notifications.",
-    )
-    install.add_argument(
         "--log-file",
         default=None,
         metavar="PATH",
@@ -217,6 +212,47 @@ def _build_service_parser(
         "--channel",
         default=SYSMON_CHANNEL,
         help=argparse.SUPPRESS,
+    )
+    install.add_argument(
+        "--pipe-name",
+        default=DEFAULT_PIPE_NAME,
+        metavar="NAME",
+        help=f"Named-pipe path (default: {DEFAULT_PIPE_NAME}).",
+    )
+    install.add_argument(
+        "--allowed-gui-exe",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Absolute path of the only GUI executable allowed to connect. "
+            "When set, the service verifies the image path and Authenticode "
+            "signature before sending hello or events."
+        ),
+    )
+    install.add_argument(
+        "--gui-thumbprint",
+        default=None,
+        metavar="THUMBPRINT",
+        help="Expected Authenticode signer thumbprint for --allowed-gui-exe.",
+    )
+    install.add_argument(
+        "--no-gui-signature-check",
+        action="store_true",
+        help="With --allowed-gui-exe, skip the Authenticode signature check (dev only).",
+    )
+    install.add_argument(
+        "--allow-dev-gui",
+        action="store_true",
+        help=(
+            "Allow the GUI to connect with the per-boot token in "
+            "%%ProgramData%%\\sigmatch\\gui.secret. Use only for development."
+        ),
+    )
+    install.add_argument(
+        "--gui-token-path",
+        default=None,
+        metavar="PATH",
+        help="Override the dev-mode GUI token file location.",
     )
 
     uninstall = actions.add_parser(
@@ -246,7 +282,7 @@ def _build_service_parser(
 
     debug = actions.add_parser(
         "debug",
-        help="Run the monitor in the foreground (no Windows service registration).",
+        help="Run the service monitor in the foreground (no SCM registration).",
     )
     debug.add_argument("--service-name", default="sigmatch", metavar="NAME")
     debug.add_argument(
@@ -267,22 +303,44 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"sigmatch {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    live = subparsers.add_parser(
-        "live",
+    run = subparsers.add_parser(
+        "run",
         parents=[common],
-        help="Follow the live Sysmon ETW provider.",
+        help="Run the service monitor in the foreground (ETW + rules + sinks + IPC).",
     )
-    live.add_argument(
+    run.add_argument(
         "--channel",
         default=SYSMON_CHANNEL,
         help="Sysmon channel (ETW consumption is fixed to the Sysmon provider).",
     )
-    live.add_argument(
+    run.add_argument(
         "--duration",
         type=float,
         default=None,
         metavar="SECONDS",
         help="Stop after this many seconds.",
+    )
+    run.add_argument(
+        "--pipe-name",
+        default=DEFAULT_PIPE_NAME,
+        metavar="NAME",
+        help=f"Named-pipe path for the GUI (default: {DEFAULT_PIPE_NAME}).",
+    )
+    run.add_argument(
+        "--no-pipe",
+        action="store_true",
+        help="Do not start the GUI named-pipe server.",
+    )
+    run.add_argument(
+        "--no-dev-gui",
+        action="store_true",
+        help="Require a configured signed GUI instead of the dev token handshake.",
+    )
+    run.add_argument(
+        "--gui-token-path",
+        default=None,
+        metavar="PATH",
+        help="Override the dev-mode GUI token file location.",
     )
 
     subparsers.add_parser(
@@ -298,20 +356,55 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _progress_printer(args: argparse.Namespace):
+    if args.quiet:
+        return None
+    last = {"discovering": -1, "loading": -1}
+
+    def progress(stage: str, current: int, total: int, path: str) -> None:
+        if stage == "discovering":
+            if current == 1 or current - last["discovering"] >= 100:
+                print(
+                    f"[sigmatch] discovering rule files: {current:,} found",
+                    file=sys.stderr,
+                )
+                last["discovering"] = current
+        elif stage == "loading":
+            if current == 1 or current == total or current - last["loading"] >= 100:
+                print(
+                    f"[sigmatch] loading rules: {current:,} / {total:,}",
+                    file=sys.stderr,
+                )
+                last["loading"] = current
+
+    return progress
+
+
 def _load(
-    args: argparse.Namespace, *, require_rules: bool = True
+    args: argparse.Namespace,
+    *,
+    require_rules: bool = True,
+    progress: callable | None = None,
 ) -> tuple[LoadResult, RuleSet, list[str]]:
     paths = _flatten_rule_args(args.rules)
     if not paths:
         paths = [str(p) for p in default_rule_paths()]
     expanded = expand_rule_paths(paths, all_rule_sets=args.all_rule_sets)
     expanded_strings = [str(path) for path in expanded]
+    printer = _progress_printer(args)
+
+    def on_progress(stage: str, current: int, total: int, path: str) -> None:
+        if printer is not None:
+            printer(stage, current, total, path)
+        if progress is not None:
+            progress(stage, current, total, path)
 
     try:
         result = load_rules(
             expanded_strings,
             min_level=args.min_level,
             statuses=args.status,
+            progress=on_progress,
         )
     except (FileNotFoundError, OSError) as exc:
         raise SystemExit(f"[sigmatch] {exc}") from exc
@@ -342,101 +435,161 @@ def _load(
     return result, RuleSet(result.rules), expanded_strings
 
 
-def _emit(rule: Rule, event: SysmonEvent, args: argparse.Namespace, json_file) -> None:
-    if args.format == "json":
-        line = _alert_json(rule, event)
-        print(line, flush=True)
-        if json_file is not None:
-            json_file.write(line + "\n")
-            json_file.flush()
-    else:
-        print(_format_text(rule, event), flush=True)
-        if json_file is not None:
-            json_file.write(_alert_json(rule, event) + "\n")
-            json_file.flush()
-
-
-def _print_stats(
-    stats: Counter[str],
-    event_ids: Counter[int],
-    rule_counts: Counter[str],
-    elapsed: float,
-) -> None:
+def _print_stats(stats: MonitorStats) -> None:
     print("[sigmatch] stats:", file=sys.stderr)
     print(
-        f"  events={stats['events']} matches={stats['matches']} "
-        f"elapsed={elapsed:.2f}s",
+        f"  events={stats.events} matches={stats.matches} "
+        f"elapsed={stats.elapsed:.2f}s rate={stats.rate:.1f}/s",
         file=sys.stderr,
     )
-    if event_ids:
-        top_events = ", ".join(f"{eid}:{count}" for eid, count in event_ids.most_common(8))
+    if stats.event_ids:
+        top_events = ", ".join(
+            f"{eid}:{count}" for eid, count in stats.event_ids.most_common(8)
+        )
         print(f"  events by id: {top_events}", file=sys.stderr)
-    if rule_counts:
-        top_rules = ", ".join(f"{count}x {title}" for title, count in rule_counts.most_common(8))
+    if stats.rule_counts:
+        top_rules = ", ".join(
+            f"{count}x {title}" for title, count in stats.rule_counts.most_common(8)
+        )
         print(f"  top rules: {top_rules}", file=sys.stderr)
 
 
-def _run(
-    events: Iterable[SysmonEvent],
-    ruleset: RuleSet,
-    args: argparse.Namespace,
-    *,
-    duration: float | None = None,
-) -> int:
-    stats: Counter[str] = Counter()
-    event_ids: Counter[int] = Counter()
-    rule_counts: Counter[str] = Counter()
-    started = time.monotonic()
+def _run_logger(verbose: bool) -> logging.Logger:
+    logger = logging.getLogger("sigmatch.run")
+    logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG if verbose else logging.WARNING)
+    logger.propagate = False
+    return logger
+
+
+def _run_config(args: argparse.Namespace) -> ServiceConfig:
+    rules = _flatten_rule_args(args.rules)
+    if not rules:
+        rules = [str(path) for path in default_rule_paths()]
+    config = ServiceConfig(
+        service_name="sigmatch-run",
+        rules=rules,
+        all_rule_sets=args.all_rule_sets,
+        min_level=args.min_level,
+        statuses=list(args.status or []),
+        json_out=str(args.json_out or ""),
+        event_log=False,
+        event_source="sigmatch",
+        log_file="",
+        log_level="DEBUG" if args.verbose else "WARNING",
+        max_events=args.max_events,
+        channel=args.channel,
+        pipe_name=args.pipe_name,
+        allow_dev_gui=not args.no_dev_gui,
+        allowed_gui_exe="",
+        gui_token_path=str(
+            args.gui_token_path or default_gui_token_path()
+        ),
+    )
+    normalize_config_paths(config, base=Path.cwd())
+    return config
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    config = _run_config(args)
+    logger = _run_logger(args.verbose)
+
+    sinks = []
+    if args.format == "json":
+        sinks.append(JsonTextSink())
+    else:
+        sinks.append(TextSink())
+    if config.json_out:
+        sinks.append(JsonlSink(config.json_out, logger=logger))
+
+    pipe = PipeServer(
+        pipe_name=config.pipe_name,
+        queue_size=config.pipe_queue_size,
+        max_instances=config.pipe_max_instances,
+        allow_dev_gui=config.allow_dev_gui,
+        token_path=config.gui_token_path,
+        logger=logger,
+        enabled=not args.no_pipe,
+    )
+    source = EtwSource(
+        config.channel,
+        duration=args.duration,
+        poll_interval=config.poll_interval,
+    )
+    monitor: Monitor | None = None
     try:
-        json_file = open(args.json_out, "a", encoding="utf-8") if args.json_out else None
-    except OSError as exc:
-        print(f"[sigmatch] cannot open --json-out file: {exc}", file=sys.stderr)
-        return 2
-
-    try:
-        for event in events:
-            if duration is not None and time.monotonic() - started >= duration:
-                break
-            stats["events"] += 1
-            event_ids[event.event_id] += 1
-            for rule in ruleset.match(event.event_id, event.lookup):
-                stats["matches"] += 1
-                rule_counts[rule.title] += 1
-                _emit(rule, event, args, json_file)
-
-            if args.max_events is not None and stats["events"] >= args.max_events:
-                break
-    finally:
-        close = getattr(events, "close", None)
-        if close is not None:
-            try:
-                close()
-            except Exception:
-                pass
-        if json_file is not None:
-            json_file.close()
-
-    if args.stats:
-        _print_stats(stats, event_ids, rule_counts, time.monotonic() - started)
-    return 0
-
-
-def _cmd_live(args: argparse.Namespace) -> int:
-    source = EtwSource(args.channel, duration=args.duration)
-    try:
-        # Start the trace session first: the ETW consumer drains buffers on its
-        # own thread, so events written while rules are compiled are queued
-        # instead of being missed (the old EventLog subscription dropped them).
+        pipe.start()
+        if not args.quiet:
+            print(
+                f"[sigmatch] monitoring {config.channel}; press Ctrl+C to stop",
+                file=sys.stderr,
+            )
+            if pipe.enabled:
+                print(
+                    f"[sigmatch] GUI pipe: {config.pipe_name} "
+                    f"(dev handshake: {'yes' if config.allow_dev_gui else 'no'})",
+                    file=sys.stderr,
+                )
+        pipe.publish_hello(
+            "loading",
+            rules_count=0,
+            files_scanned=0,
+            total_events=0,
+            total_matches=0,
+        )
+        # Start ETW before compiling rules: the consumer buffers events while
+        # Python is busy, so no event is lost during a cold rule load.
         source.start()
-        _, ruleset, _ = _load(args)
-        return _run(source, ruleset, args, duration=args.duration)
+        result, ruleset, _ = _load(args, progress=pipe.publish_progress)
+        pipe.publish_hello(
+            "running",
+            rules_count=len(ruleset),
+            files_scanned=result.files_scanned,
+            total_events=0,
+            total_matches=0,
+        )
+        monitor = Monitor(
+            source,
+            ruleset,
+            sinks,
+            ipc=pipe,
+            logger=logger,
+            max_events=config.max_events,
+        )
+        stats = monitor.run()
     except SourceError as exc:
         print(f"[sigmatch] {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        if monitor is not None:
+            monitor.stop()
+        else:
+            source.close()
         return 130
+    except Exception as exc:
+        logger.exception("sigmatch run failed")
+        print(
+            f"[sigmatch] unexpected error: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
     finally:
+        for sink in sinks:
+            try:
+                sink.close()
+            except Exception:
+                pass
+        # Monitor.run closes the source; closing again is idempotent and
+        # covers interrupts between Monitor construction and run().
         source.close()
+        pipe.close()
+
+    if args.stats:
+        _print_stats(stats)
+    return 0
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -463,7 +616,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_service(args: argparse.Namespace) -> int:
     try:
-        from .service import cli_service
+        from .windows_service import cli_service
     except Exception as exc:  # pragma: no cover - import failure is rare
         print(
             f"[sigmatch] cannot load Windows service support: "
@@ -486,12 +639,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or (argv[0].startswith("-") and argv[0] not in {"-h", "--help", "--version"}):
-        argv = ["live", *argv]
+        argv = ["run", *argv]
 
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.command == "live":
-        return _cmd_live(args)
+    if args.command == "run":
+        return _cmd_run(args)
     if args.command == "validate":
         return _cmd_validate(args)
     if args.command == "service":

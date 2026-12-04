@@ -5,13 +5,18 @@ Microsoft Sysmon events in real time.  It consumes the Sysmon ETW provider
 (`Microsoft-Windows-Sysmon`) through its own real-time trace session, decodes
 each event with TDH, and evaluates the applicable Sigma detections locally.
 
-It is a matching engine, not a converter: rules are evaluated directly and
-alerts are emitted as text, JSONL, Windows event log entries or interactive
-desktop notifications.
+The project is split into two independent halves:
+
+* **`sigmatch/`** - the headless rule engine and Windows service.  It owns the
+  only ETW session and the only compiled `RuleSet` on the machine.  It has no
+  PyQt6 dependency.
+* **`sigmatch_gui/`** - a standalone PyQt6 desktop UI.  It has no PyYAML,
+  pyetwkit or rule-engine dependency; it only speaks newline-delimited JSON to
+  the service over a secured Windows named pipe.
 
 ## Features
 
-* Live Sysmon ETW consumption (`live`) with ~10-25 ms reaction time.
+* Live Sysmon ETW consumption with ~10-25 ms reaction time.
 * Loads `sigma/rules` (and optionally the emerging-threats, threat-hunting,
   compliance and DFIR collections).
 * Maps Sigma Windows logsource categories to Sysmon event IDs.
@@ -27,106 +32,147 @@ desktop notifications.
 * ETW events are normalised to the EventLog XML field form
   (`GrantedAccess`/`LogonId` as `0x...` hex, braced GUIDs) so Sigma rules see
   the values they expect.
-* Optional PyQt6 desktop UI that follows the live feed, shows rule matches,
-  and lets you inspect every event.
-* Optional headless Windows service that starts at boot, writes alerts to the
-  Windows event log and JSONL, and shows high/critical matches to the logged-on
-  user without opening a GUI.
+* Durable alert sinks: JSONL file and the Windows Application event log.
+* A secured local named-pipe IPC stream for the desktop UI.  Events are
+  serialised **only while a GUI is connected**, and a bounded queue drops old
+  unmatched events first so a hung GUI can never stall ETW ingestion.
+* Strictly elevated, admin-only GUI startup; the service verifies the GUI
+  process token, image path and (optionally) Authenticode signature.
 
 ## Requirements
 
 * Windows 10/11 or Windows Server.
-* Python 3.9+ (tested with Python 3.14).
-* `PyYAML`:
+* Python 3.9+ (tested with Python 3.13/3.14).
+* `PyYAML` for the service/rule engine.
+* `pyetwkit` for live ETW (`pip install pyetwkit`; prebuilt wheels exist for
+  64-bit CPython 3.10-3.14).
+* `pywin32` for `sigmatch service ...` and the Windows event log sink.
+* `PyQt6` for the desktop UI.
+
+`sigmatch` no longer downloads or installs Sysmon at runtime.  Install Sysmon
+from Sysinternals and start its service (`Sysmon64` or `Sysmon`) first; see
+`config/sysmon-sigmatch.xml` for a test-friendly configuration.  Set
+`SIGMATCH_SYSMON_CONFIG` to use a different configuration file, or
+`SIGMATCH_SYSMON_PATH` to point at an existing `Sysmon64.exe`/`Sysmon.exe`.
 
 ```powershell
 python -m pip install -r requirements.txt
-# or install the package (adds a `sigmatch` command)
-python -m pip install -e .
+# or install the package with the extras you need
+python -m pip install -e ".[service,gui,etw]"
 ```
 
-Live reading needs `pyetwkit` (Sysmon ETW provider; prebuilt wheels for 64-bit
-CPython 3.10-3.14). If it is missing, sigmatch installs it automatically with
-pip. If Sysmon is not installed, sigmatch downloads it from
-Microsoft Sysinternals, installs it with `config/sysmon-sigmatch.xml`, and
-starts the service. Those steps need administrator rights, and failures are
-reported with manual installation instructions.
+Reading the Sysmon channel and creating an ETW trace normally requires an
+elevated shell.  Sysmon must be configured to log the event types you want to
+match.
 
-The headless service also needs `pywin32`; install it with the service extra:
+## Architecture
 
-```powershell
-python -m pip install -e ".[service]"
-# or
-python -m pip install pywin32
+```text
+sigmatch/
+  cli.py             validate, run (foreground), service ...
+  config.py          ServiceConfig, paths, pipe/GUI policy
+  events.py          SysmonEvent + ETW normalisation
+  matchers.py        Sigma value/field/keyword matchers
+  condition.py       Sigma condition AST
+  rules.py           Rule, RuleSet, load_rules, expand_rule_paths
+  sources.py         EventSource protocol + EtwSource
+  sinks.py           AlertSink, JsonlSink, EventLogSink, formatting
+  ipc.py             secured named-pipe server + bounded broadcaster
+  monitor.py         single source -> ruleset -> sinks + IPC loop
+  windows_service.py SigmatchService + SCM management
+
+sigmatch_gui/
+  app.py             strict elevation + QApplication startup
+  client.py          named-pipe client (reconnect, retry, server check)
+  models.py          IPC DTOs, EventTableModel, EventFilterProxyModel
+  render.py          EVENT_NAMES, event_summary, render_event_xml
+  window.py          MainWindow, Banner, details, tray notifications
+  assets/            icon.ico, icon.png
 ```
 
-Reading the Sysmon channel normally requires an elevated shell.  Sysmon must be
-configured to log the event types you want to match.  See
-`config/sysmon-sigmatch.xml` for a test-friendly configuration, or set
-`SIGMATCH_SYSMON_CONFIG` to use a different configuration file. Set
-`SIGMATCH_SYSMON_PATH` to use an existing `Sysmon64.exe`/`Sysmon.exe`.
+The service is the only process that reads ETW and compiles Sigma rules.  The
+GUI can be closed and reopened without affecting monitoring or durable alerts.
 
 ## Desktop UI
 
-The UI follows the live Sysmon channel from launch until you close the window.
-It shows every event, highlights Sigma matches, and opens event fields, matched
-rule details, and the raw XML when you click a row.  Rules are loaded in the
-background with a progress bar.
-
-Two checkboxes above the event list control the live view.  "Only events with
-Sigma matches" is off by default and filters the table to matching events.
-"Notify for high/critical matches" is on by default and sends a Windows
-notification when a high or critical Sigma rule matches.  Clicking a
-notification brings the window forward and selects the matching event.
+The UI connects to the running service and shows every live Sysmon event plus
+the Sigma rules it matched.  It supports an "Only events with Sigma matches"
+filter, event fields, matched-rule details, reconstructed raw XML, status
+totals, loading progress, error banners with **Retry**, and high/critical tray
+notifications.
 
 ```powershell
-python -m pip install PyQt6
-python sigmatch_gui.py --rules Z:\sigma
+python sigmatch_gui.py
+# or, after an editable install:
+sigmatch-gui
 ```
 
-Or install the optional GUI entry point:
+The GUI always requests administrator rights through User Account Control.  It
+never displays the window or connects to the pipe unelevated; there is no
+`--no-elevate` escape hatch.  If UAC is cancelled, it exits.
+
+The installed service runs as `NT AUTHORITY\SYSTEM`; the GUI verifies that the
+pipe server is SYSTEM (SID `S-1-5-18`) before trusting it.  Use
+`--server-account SID` if the service runs under a different account.  For
+development with `python -m sigmatch run` (which runs as an elevated
+administrator, not SYSTEM), start the GUI with `--allow-elevated-server`.
+
+If the service is not running, the GUI shows an inline error with **Retry** and
+keeps trying to reconnect.
+
+### Packaging the GUI
+
+`sigmatch_gui/sigmatch-gui.spec` builds a standalone `sigmatch-gui.exe` with the
+`requireAdministrator` manifest in `sigmatch_gui/sigmatch-gui.manifest`.  Sign
+the binary, install it under an admin-write-only directory such as
+`C:\Program Files\sigmatch\`, and point `ServiceConfig.allowed_gui_exe` /
+`gui_thumbprint` at it.
 
 ```powershell
-python -m pip install -e ".[gui]"
-sigmatch-gui --rules Z:\sigma
+python -m pip install pyinstaller
+pyinstaller sigmatch_gui/sigmatch-gui.spec
 ```
-
-The UI requests administrator rights automatically through User Account Control,
-because starting a Sysmon ETW trace session requires elevation.  Use
-`--no-elevate` only for development; live reading will normally fail without
-administrator rights.  If the rules cannot be found or the Sysmon channel is
-unavailable, the window shows an inline message with a Retry button.
 
 ## Windows service (headless)
 
-The service runs the same matcher as `sigmatch live` in the background with no
-window.  It starts automatically at boot (unless `--startup manual` is used),
-writes every match to the Windows Application event log and a JSONL file, and
-shows high/critical matches as a message box in the active interactive session
-(Windows services run in session 0, so a normal window is not possible).
+The service starts at boot (unless `--startup manual` is used), writes every
+match to the Windows Application event log and a JSONL file, and streams live
+events to the GUI while one is connected.
 
 ```powershell
-# Install, configure and start the service (LocalSystem, automatic startup)
-python -m sigmatch service install --rules Z:\sigma
+# Install, configure and start the service (LocalSystem, automatic startup).
+# --allowed-gui-exe is strongly recommended for a hardened deployment.
+python -m sigmatch service install --rules Z:\sigma `
+    --allowed-gui-exe "C:\Program Files\sigmatch\sigmatch-gui.exe" `
+    --gui-thumbprint "THUMBPRINT"
 
-# Equivalent convenience launchers
+# Convenience launchers
 python sigmatch_service.py install --rules Z:\sigma
 sigmatch-service install --rules Z:\sigma
 ```
 
 Common options for `install`:
 
-* `--notify-level high|critical|medium|low|informational|off` controls desktop
-  notifications (default: `high`).  `--no-notify` disables them completely.
-* `--notify-cooldown SECONDS` prevents a burst of message boxes (default: 2).
-* `--json-out PATH` changes the JSONL alert file
-  (default: `%ProgramData%\sigmatch\alerts.jsonl`).
-* `--no-event-log` disables Windows event log alerts.
+* `--allowed-gui-exe PATH` - the only GUI image allowed to connect.  The
+  service verifies the client image path, elevation, Administrators membership,
+  High integrity and (by default) its Authenticode signature before sending
+  `hello` or any events.
+* `--gui-thumbprint THUMBPRINT` - expected signer thumbprint for the configured
+  GUI binary.
+* `--no-gui-signature-check` - skip the Authenticode check (development only).
+* `--allow-dev-gui` - allow the GUI to connect with the per-boot token in
+  `%ProgramData%\sigmatch\gui.secret`.  Use only for development.  A custom
+  `--service-name` uses `gui-<name>.secret`; pass that path to the GUI with
+  `--gui-token-file`.
+* `--pipe-name NAME` - named-pipe path (default `\\.\pipe\sigmatch`).
+* `--json-out PATH` - JSONL alert file (default
+  `%ProgramData%\sigmatch\alerts.jsonl`).
+* `--no-event-log` - disable Windows event log alerts.
 * `--startup auto|delayed|manual|disabled` and `--no-start` control startup.
 * `--service-name NAME` installs a separate instance; its configuration and
   default alert/log files get a name suffix.
 * `--all-rule-sets`, `--min-level` and `--status` filter rules exactly like
-  `sigmatch live`.
+  `sigmatch run`.
 * `--username ACCOUNT --password PASSWORD` runs the service as another account;
   the default is `LocalSystem`, which can read ETW and manage Sysmon.
 
@@ -154,46 +200,52 @@ To test the exact service configuration in a console first (Ctrl+C stops it):
 python -m sigmatch service debug --config C:\ProgramData\sigmatch\service.json
 ```
 
-If no interactive user is logged on, desktop notifications are skipped but the
-event log and JSONL alert are still written.  High and medium alerts use event
-ID 1 (Error/Warning), low/informational alerts and lifecycle messages use event
-ID 2 (Information), and service failures use event ID 3 (Error).
+## IPC protocol
 
-## Getting the rules
+The service creates `\\.\pipe\sigmatch` with a protected DACL
+(`D:P(A;;GA;;;SY)(A;;GA;;;BA)`), a High mandatory integrity label
+(`S:(ML;;NRNW;;;HI)`), `PIPE_REJECT_REMOTE_CLIENTS` and
+`FILE_FLAG_FIRST_PIPE_INSTANCE`.  Only SYSTEM and elevated Administrators can
+connect, and another process cannot squat the pipe name.
 
-```powershell
-git clone --depth 1 https://github.com/SigmaHQ/sigma.git Z:\sigma
-```
+Messages are newline-delimited JSON:
 
-The default rule location is `./sigma/rules`, then
-`<tool dir>/sigma/rules`, then `<tool dir>/../sigma/rules`.  Use `--rules` to
-point anywhere explicitly:
+* **Service -> GUI:** `hello` (state, rule/file/total counts, optional warning
+  or error `Problem`), `progress` (`stage`, `current`, `total`, `path`),
+  `status` (`running`, `error`, totals) and `event` (event fields plus the
+  matched rule metadata).
+* **GUI -> Service:** `retry` (reload rules / restart ETW after an error) and,
+  in dev mode, `auth` with the per-boot token.
 
-```powershell
-python -m sigmatch live --rules Z:\sigma --duration 60
-```
+The service never blocks on the GUI: events are pushed through a bounded queue
+(2000 messages by default) that drops the oldest unmatched event first, and
+publishing is a no-op when no GUI is connected.
 
-Passing a Sigma repository root loads `rules` by default.  Add
-`--all-rule-sets` to also load `rules-emerging-threats`,
-`rules-threat-hunting`, `rules-compliance` and `rules-dfir`.
+## Running in the foreground
 
-## Usage
-
-### Live Sysmon
+`sigmatch run` runs the exact same `Monitor` class as the service, with text
+or JSON alerts on stdout and an optional JSONL file.  It starts ETW before
+compiling rules so events written during a cold rule load are queued instead of
+lost.  It also starts the GUI named-pipe server by default (disable it with
+`--no-pipe`).
 
 ```powershell
 # Follow live events for 5 minutes, print human-readable alerts and stats
-python -m sigmatch live --rules Z:\sigma --duration 300 --stats
+python -m sigmatch run --rules Z:\sigma --duration 300 --stats
 
 # Write JSONL alerts while following live events
-python -m sigmatch live --rules Z:\sigma --format json `
+python -m sigmatch run --rules Z:\sigma --format json `
     --json-out Z:\alerts.jsonl
 
 # Only medium and above, stable/test rules
-python -m sigmatch live --min-level medium --status stable --status test
+python -m sigmatch run --min-level medium --status stable --status test
 ```
 
-### Validate the rule set
+For the GUI to connect to a foreground run, start it with
+`--allow-elevated-server` (the foreground process is an elevated administrator,
+not SYSTEM).
+
+## Validate the rule set
 
 ```powershell
 python -m sigmatch validate --rules Z:\sigma --verbose
@@ -264,15 +316,16 @@ against all Sysmon events.
   files invalidate it automatically.  A warm start takes well under a second.
   Set `SIGMATCH_RULE_CACHE=0` to bypass the cache, or
   `SIGMATCH_RULE_CACHE_DIR` to put it somewhere else.
-* `live` starts its ETW session before rules are compiled, so events written
-  during loading are queued and matched instead of being dropped.
 * ETW has no `EventRecordID` (the EventLog service assigns it), so JSON alerts
-  from `live` carry `"EventRecordID": null` and text alerts omit `record=`.
+  from `run` carry `"EventRecordID": null` and text alerts omit `record=`.
   No shipped SigmaHQ rule references that field.
 * `Security_UserID` comes from the EventLog XML header and is not part of the
   Sysmon ETW payload; no shipped rule references it either.
 * The desktop UI reconstructs EventLog-style XML for ETW events in the raw
   view, because ETW events have no source XML document.
+* The service no longer shows `WTSSendMessageW` message boxes.  High/critical
+  notifications are the GUI's `QSystemTrayIcon` responsibility; durable alerts
+  still go to the event log and JSONL file even when no GUI is connected.
 
 ## Why ETW (measured)
 
@@ -295,17 +348,36 @@ starves other Python threads (a 5 ms sleeper became a 203 ms sleeper with a
 200 ms timeout).  `sigmatch` therefore polls with `try_next_event()` and sleeps
 in Python, which releases the GIL.
 
-## Development
+## Development and testing
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-The test suite includes unit tests for matchers, condition parsing, the ETW
-normaliser, the rule loader, and integration tests that validate rule sets.
-`tests/live_rules` contains a rule set used for manual end-to-end checks
-against a real Sysmon installation.
+Most tests run fast in pure Python without administrator rights, ETW, Sysmon or
+PyQt6:
+
+* `tests/test_monitor.py` - `FakeEventSource`, fake sinks/IPC, stats,
+  `max_events`, shutdown and per-sink error isolation.
+* `tests/test_config.py`, `tests/test_sinks.py`, `tests/test_ipc.py` -
+  configuration, formatting, JSONL/event-log sinks, IPC framing, bounded-queue
+  backpressure and security constants.
+* `tests/gui/test_gui.py` - the PyQt6 window driven by synthetic `hello`,
+  `progress`, `status` and `event` payloads (table rows, matched-only filter,
+  severity colours, details tabs, raw XML, banners, tray notifications).
+
+Optional elevated end-to-end tests:
+
+```powershell
+# Real ETW + Sysmon + GUI named pipe
+$env:SIGMATCH_RUN_LIVE_TESTS = "1"
+python -m pytest tests/gui/test_gui.py -q
+
+# Install, start, alert, restart and remove a temporary Windows service
+$env:SIGMATCH_RUN_SERVICE_TEST = "1"
+python -m pytest tests/test_windows_service.py -q
+```
 
 Validation performed during development:
 
@@ -313,7 +385,7 @@ Validation performed during development:
   0 compile errors.
 * Extended collections (`rules-emerging-threats`, `rules-threat-hunting`,
   `rules-compliance`, `rules-dfir`): 2,256 rules, 0 compile errors.
-* Sysmon 15.22 live end-to-end tests matched event IDs 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 13, 15, 16,
-  17, 18, 19, 20, 21, 22, 23, 24, 25, 27 and 29.
+* Sysmon 15.22 live end-to-end tests matched event IDs 1, 2, 3, 4, 5, 7, 8, 9,
+  10, 11, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27 and 29.
 * Event-ID mapping also covers 6 (driver load), 12, 14, 26, 28 and 255; those
   paths are exercised by unit tests and category mapping validation.

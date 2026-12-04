@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sigmatch"
-version = "1.0.0"
+version = "1.2.0"
 description = "Match SigmaHQ rules against Microsoft Sysmon events in real time"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -17,18 +17,18 @@ dev = ["pytest>=8.0"]
 gui = ["PyQt6>=6.7"]
 # Required for `sigmatch service ...` (the headless Windows service).
 service = ["pywin32>=306; platform_system == 'Windows'"]
-# `sigmatch live` auto-installs this; the extra is for offline/pre-seeded installs.
+# Required for `sigmatch run` and the service to consume Sysmon ETW.
 etw = ["pyetwkit>=3.2"]
 
 [project.scripts]
 sigmatch = "sigmatch.cli:main"
-sigmatch-service = "sigmatch.service:main"
+sigmatch-service = "sigmatch.windows_service:main"
 
 [project.gui-scripts]
-sigmatch-gui = "sigmatch.gui:main"
+sigmatch-gui = "sigmatch_gui.app:main"
 
 [tool.setuptools.packages.find]
-include = ["sigmatch*"]
+include = ["sigmatch*", "sigmatch_gui*"]
 
 [tool.setuptools.package-data]
-sigmatch = ["assets/*.ico", "assets/*.png"]
+sigmatch_gui = ["assets/*.ico", "assets/*.png", "*.manifest"]
