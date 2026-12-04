@@ -8,6 +8,7 @@ import os
 import pickle
 import sys
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -184,10 +185,21 @@ def _yaml_documents_from_text(text: str) -> list[Mapping[str, Any]]:
 
 
 def _read_rule_text(path: Path) -> tuple[str | None, str | None]:
-    try:
-        return path.read_text(encoding="utf-8"), None
-    except (OSError, UnicodeError) as exc:
-        return None, f"cannot read rule file: {exc}"
+    last_error: OSError | None = None
+    for attempt in range(3):
+        try:
+            return path.read_text(encoding="utf-8"), None
+        except UnicodeError as exc:
+            return None, f"cannot read rule file: {exc}"
+        except OSError as exc:
+            # Windows occasionally returns transient sharing/parameter errors
+            # for files being scanned or touched by another process.  A short
+            # retry keeps one flaky read from dropping a rule (or poisoning the
+            # compiled-rule cache).
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.02 * (attempt + 1))
+    return None, f"cannot read rule file: {last_error}"
 
 
 def _iter_yaml_documents(path: Path) -> Iterator[Mapping[str, Any]]:
@@ -446,7 +458,7 @@ def _read_rule_file_texts(
 # Compiled rule cache
 # ---------------------------------------------------------------------------
 
-_CACHE_FORMAT = "sigmatch-rule-cache-v2"
+_CACHE_FORMAT = "sigmatch-rule-cache-v3"
 _CACHE_MODULES = ("rules.py", "matchers.py", "condition.py")
 _CACHE_KEEP = 16
 
@@ -717,7 +729,9 @@ def load_rule_records(
             result.rules.append(rule)
             result.skipped[f"loaded:{mapping_reason}"] += 1
 
-    if cache_path is not None and result.rules:
+    # Never persist a load that had read/compile errors: a transient read
+    # failure would otherwise be replayed from the cache until the files change.
+    if cache_path is not None and result.rules and not result.errors:
         _store_cached_result(cache_path, result)
     return result
 

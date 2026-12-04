@@ -15,11 +15,14 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 gui = ["PyQt6>=6.7"]
+# Required for `sigmatch service ...` (the headless Windows service).
+service = ["pywin32>=306; platform_system == 'Windows'"]
 # `sigmatch live` auto-installs this; the extra is for offline/pre-seeded installs.
 etw = ["pyetwkit>=3.2"]
 
 [project.scripts]
 sigmatch = "sigmatch.cli:main"
+sigmatch-service = "sigmatch.service:main"
 
 [project.gui-scripts]
 sigmatch-gui = "sigmatch.gui:main"

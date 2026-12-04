@@ -133,6 +133,9 @@ class EtwSource:
     def _names(self) -> Iterator[str]:
         if self._session_name:
             yield self._session_name
+            # A stale service session must not prevent monitoring: fall back to
+            # a unique name if the stable name is still in use.
+            yield f"{self._session_name}-{int(time.time() * 1000) % 100000:05d}"
             return
         base = f"sigmatch-sysmon-{os.getpid()}"
         yield base

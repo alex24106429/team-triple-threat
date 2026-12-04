@@ -315,6 +315,30 @@ def test_rule_cache_hit_and_invalidation(tmp_path, monkeypatch):
     assert [rule.title for rule in third.rules] == ["Changed Rule"]
 
 
+def test_rule_cache_not_stored_with_read_errors(tmp_path, monkeypatch):
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("SIGMATCH_RULE_CACHE_DIR", str(cache_dir))
+    write_rule(rules_dir, "rule")
+
+    original_reader = rules_module._read_rule_text
+
+    def broken_reader(path):
+        return None, "simulated transient read error"
+
+    monkeypatch.setattr(rules_module, "_read_rule_text", broken_reader)
+    failed = load_rules([rules_dir])
+    assert failed.errors
+    assert not list(cache_dir.glob("*.pkl"))
+
+    # A later successful load must not replay the transient failure from cache.
+    monkeypatch.setattr(rules_module, "_read_rule_text", original_reader)
+    recovered = load_rules([rules_dir])
+    assert not recovered.errors
+    assert len(recovered.rules) == 1
+
+
 def test_rule_cache_respects_filters(tmp_path, monkeypatch):
     rules_dir = tmp_path / "rules"
     rules_dir.mkdir()

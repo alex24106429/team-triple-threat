@@ -6,7 +6,8 @@ Microsoft Sysmon events in real time.  It consumes the Sysmon ETW provider
 each event with TDH, and evaluates the applicable Sigma detections locally.
 
 It is a matching engine, not a converter: rules are evaluated directly and
-alerts are emitted as text or JSONL.
+alerts are emitted as text, JSONL, Windows event log entries or interactive
+desktop notifications.
 
 ## Features
 
@@ -28,6 +29,9 @@ alerts are emitted as text or JSONL.
   the values they expect.
 * Optional PyQt6 desktop UI that follows the live feed, shows rule matches,
   and lets you inspect every event.
+* Optional headless Windows service that starts at boot, writes alerts to the
+  Windows event log and JSONL, and shows high/critical matches to the logged-on
+  user without opening a GUI.
 
 ## Requirements
 
@@ -47,6 +51,14 @@ pip. If Sysmon is not installed, sigmatch downloads it from
 Microsoft Sysinternals, installs it with `config/sysmon-sigmatch.xml`, and
 starts the service. Those steps need administrator rights, and failures are
 reported with manual installation instructions.
+
+The headless service also needs `pywin32`; install it with the service extra:
+
+```powershell
+python -m pip install -e ".[service]"
+# or
+python -m pip install pywin32
+```
 
 Reading the Sysmon channel normally requires an elevated shell.  Sysmon must be
 configured to log the event types you want to match.  See
@@ -84,6 +96,68 @@ because starting a Sysmon ETW trace session requires elevation.  Use
 `--no-elevate` only for development; live reading will normally fail without
 administrator rights.  If the rules cannot be found or the Sysmon channel is
 unavailable, the window shows an inline message with a Retry button.
+
+## Windows service (headless)
+
+The service runs the same matcher as `sigmatch live` in the background with no
+window.  It starts automatically at boot (unless `--startup manual` is used),
+writes every match to the Windows Application event log and a JSONL file, and
+shows high/critical matches as a message box in the active interactive session
+(Windows services run in session 0, so a normal window is not possible).
+
+```powershell
+# Install, configure and start the service (LocalSystem, automatic startup)
+python -m sigmatch service install --rules Z:\sigma
+
+# Equivalent convenience launchers
+python sigmatch_service.py install --rules Z:\sigma
+sigmatch-service install --rules Z:\sigma
+```
+
+Common options for `install`:
+
+* `--notify-level high|critical|medium|low|informational|off` controls desktop
+  notifications (default: `high`).  `--no-notify` disables them completely.
+* `--notify-cooldown SECONDS` prevents a burst of message boxes (default: 2).
+* `--json-out PATH` changes the JSONL alert file
+  (default: `%ProgramData%\sigmatch\alerts.jsonl`).
+* `--no-event-log` disables Windows event log alerts.
+* `--startup auto|delayed|manual|disabled` and `--no-start` control startup.
+* `--service-name NAME` installs a separate instance; its configuration and
+  default alert/log files get a name suffix.
+* `--all-rule-sets`, `--min-level` and `--status` filter rules exactly like
+  `sigmatch live`.
+* `--username ACCOUNT --password PASSWORD` runs the service as another account;
+  the default is `LocalSystem`, which can read ETW and manage Sysmon.
+
+Control and inspect it with:
+
+```powershell
+python -m sigmatch service status
+python -m sigmatch service restart
+python -m sigmatch service stop
+python -m sigmatch service uninstall
+
+# Read recent service alerts from the Application log
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='sigmatch'} -MaxEvents 20
+```
+
+The installer writes `%ProgramData%\sigmatch\service.json` and a rotating
+service log to `%ProgramData%\sigmatch\service.log`.  Re-run `service install`
+with new options to update the configuration; the service is stopped, updated
+and started again.  The installer also configures SCM recovery actions so an
+unexpected service failure is retried after 5, 10 and 30 seconds.
+
+To test the exact service configuration in a console first (Ctrl+C stops it):
+
+```powershell
+python -m sigmatch service debug --config C:\ProgramData\sigmatch\service.json
+```
+
+If no interactive user is logged on, desktop notifications are skipped but the
+event log and JSONL alert are still written.  High and medium alerts use event
+ID 1 (Error/Warning), low/informational alerts and lifecycle messages use event
+ID 2 (Information), and service failures use event ID 3 (Error).
 
 ## Getting the rules
 

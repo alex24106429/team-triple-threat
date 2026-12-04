@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from collections import Counter
 from typing import Iterable, Sequence
 
 from . import __version__
+from .alerts import alert_json as _alert_json
+from .alerts import format_text as _format_text
 from .events import SYSMON_CHANNEL, SysmonEvent
 from .rules import (
     LoadResult,
@@ -20,27 +21,6 @@ from .rules import (
     load_rules,
 )
 from .sources import EtwSource, SourceError
-
-TEXT_FIELDS = (
-    "Image",
-    "CommandLine",
-    "ParentImage",
-    "ParentCommandLine",
-    "TargetFilename",
-    "TargetObject",
-    "Details",
-    "NewName",
-    "DestinationIp",
-    "DestinationPort",
-    "DestinationHostname",
-    "QueryName",
-    "PipeName",
-    "SourceImage",
-    "TargetImage",
-    "GrantedAccess",
-    "User",
-    "State",
-)
 
 
 def _flatten_rule_args(values: Sequence[Sequence[str]] | None) -> list[str]:
@@ -104,6 +84,180 @@ def _build_common_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_service_parser(
+    parser: argparse.ArgumentParser | None = None,
+) -> argparse.ArgumentParser:
+    """Add the ``sigmatch service ...`` command tree to *parser*."""
+
+    if parser is None:
+        parser = argparse.ArgumentParser(
+            prog="sigmatch service",
+            description="Install, control and debug the headless Windows service.",
+        )
+    actions = parser.add_subparsers(dest="service_action", required=True)
+
+    install = actions.add_parser(
+        "install",
+        help="Install or update the service and its configuration.",
+    )
+    install.add_argument(
+        "--service-name",
+        default="sigmatch",
+        metavar="NAME",
+        help="Windows service name (default: sigmatch).",
+    )
+    install.add_argument(
+        "--display-name",
+        default=None,
+        metavar="TEXT",
+        help="Service display name shown in Services.msc.",
+    )
+    install.add_argument(
+        "--startup",
+        choices=["auto", "delayed", "manual", "disabled"],
+        default="auto",
+        help="Service startup type (default: auto).",
+    )
+    install.add_argument(
+        "--no-start",
+        action="store_true",
+        help="Install/update the service without starting it.",
+    )
+    install.add_argument(
+        "--username",
+        default=None,
+        metavar="ACCOUNT",
+        help="Run the service as this account (default: LocalSystem).",
+    )
+    install.add_argument(
+        "--password",
+        default=None,
+        metavar="PASSWORD",
+        help="Password for --username.",
+    )
+    install.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="Configuration file (default: %%ProgramData%%\\sigmatch\\service.json).",
+    )
+    install.add_argument(
+        "-r",
+        "--rules",
+        action="append",
+        nargs="+",
+        metavar="PATH",
+        help="Sigma rule file/directory (repeatable). Defaults to sigma/rules.",
+    )
+    install.add_argument(
+        "--all-rule-sets",
+        action="store_true",
+        help="Also load the emerging-threats, threat-hunting, compliance and DFIR collections.",
+    )
+    install.add_argument(
+        "--min-level",
+        choices=["informational", "low", "medium", "high", "critical"],
+        default=None,
+        help="Only load rules at or above this level.",
+    )
+    install.add_argument(
+        "--status",
+        action="append",
+        metavar="STATUS",
+        help="Only load rules with this status (repeatable, e.g. stable, test).",
+    )
+    install.add_argument(
+        "--json-out",
+        default=None,
+        metavar="PATH",
+        help="Append JSONL alerts to this file (default: %%ProgramData%%\\sigmatch\\alerts.jsonl).",
+    )
+    install.add_argument(
+        "--no-event-log",
+        action="store_true",
+        help="Do not write alerts to the Windows Application event log.",
+    )
+    install.add_argument(
+        "--notify-level",
+        choices=["critical", "high", "medium", "low", "informational", "off"],
+        default="high",
+        help="Minimum level for an interactive desktop notification (default: high).",
+    )
+    install.add_argument(
+        "--notify-cooldown",
+        type=float,
+        default=2.0,
+        metavar="SECONDS",
+        help="Minimum seconds between desktop notifications (default: 2).",
+    )
+    install.add_argument(
+        "--no-notify",
+        action="store_true",
+        help="Disable interactive desktop notifications.",
+    )
+    install.add_argument(
+        "--log-file",
+        default=None,
+        metavar="PATH",
+        help="Service log file (default: %%ProgramData%%\\sigmatch\\service.log).",
+    )
+    install.add_argument(
+        "--log-level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        default="INFO",
+        help="Service log level (default: INFO).",
+    )
+    install.add_argument(
+        "--max-events",
+        type=int,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    install.add_argument(
+        "--channel",
+        default=SYSMON_CHANNEL,
+        help=argparse.SUPPRESS,
+    )
+
+    uninstall = actions.add_parser(
+        "uninstall",
+        help="Stop and remove the service.",
+    )
+    uninstall.add_argument("--service-name", default="sigmatch", metavar="NAME")
+    uninstall.add_argument(
+        "--keep-config",
+        action="store_true",
+        help="Keep the service configuration file.",
+    )
+    uninstall.add_argument(
+        "--remove-data",
+        action="store_true",
+        help="Also delete this service's alert and log files.",
+    )
+
+    for action, help_text in (
+        ("start", "Start the service."),
+        ("stop", "Stop the service."),
+        ("restart", "Restart the service."),
+        ("status", "Show service state and configuration paths."),
+    ):
+        command = actions.add_parser(action, help=help_text)
+        command.add_argument("--service-name", default="sigmatch", metavar="NAME")
+
+    debug = actions.add_parser(
+        "debug",
+        help="Run the monitor in the foreground (no Windows service registration).",
+    )
+    debug.add_argument("--service-name", default="sigmatch", metavar="NAME")
+    debug.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="Configuration file (default: the installed service's config).",
+    )
+    return parser
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = _build_common_parser()
     parser = argparse.ArgumentParser(
@@ -136,6 +290,11 @@ def _build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Load and compile rules, then report statistics and errors.",
     )
+    service = subparsers.add_parser(
+        "service",
+        help="Install and control the headless Windows service.",
+    )
+    _build_service_parser(service)
     return parser
 
 
@@ -181,44 +340,6 @@ def _load(
         raise SystemExit("No Sysmon-compatible rules were loaded.")
 
     return result, RuleSet(result.rules), expanded_strings
-
-
-def _format_text(rule: Rule, event: SysmonEvent) -> str:
-    timestamp = event.timestamp.strftime("%Y-%m-%d %H:%M:%S") if event.timestamp else "-"
-    parts = [
-        f"[{timestamp}]",
-        f"{rule.level.upper():<13}",
-        f"{rule.title}",
-        f"(event={event.event_id}",
-    ]
-    if event.record_id is not None:
-        parts[-1] += f" record={event.record_id}"
-    parts[-1] += ")"
-    extras: list[str] = []
-    for name in TEXT_FIELDS:
-        value = event.get(name)
-        if value:
-            extras.append(f"{name}={value}")
-    if extras:
-        parts.append(" ".join(extras))
-    parts.append(f"[rule={rule.id}]")
-    return " ".join(parts)
-
-
-def _alert_json(rule: Rule, event: SysmonEvent) -> str:
-    payload = {
-        "timestamp": event.timestamp.isoformat() if event.timestamp else None,
-        "event": event.to_output(),
-        "rule": {
-            "title": rule.title,
-            "id": rule.id,
-            "level": rule.level,
-            "status": rule.status,
-            "path": rule.path,
-            "tags": list(rule.tags),
-        },
-    }
-    return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
 
 
 def _emit(rule: Rule, event: SysmonEvent, args: argparse.Namespace, json_file) -> None:
@@ -340,6 +461,19 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_service(args: argparse.Namespace) -> int:
+    try:
+        from .service import cli_service
+    except Exception as exc:  # pragma: no cover - import failure is rare
+        print(
+            f"[sigmatch] cannot load Windows service support: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+    return cli_service(args)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # Windows consoles/files default to the ANSI code page; Sysmon fields can
     # contain characters from vendor descriptions that are not representable
@@ -360,6 +494,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_live(args)
     if args.command == "validate":
         return _cmd_validate(args)
+    if args.command == "service":
+        return _cmd_service(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
