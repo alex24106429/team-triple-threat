@@ -19,10 +19,10 @@ from .ipc import DEFAULT_PIPE_NAME
 from .rules import LEVELS, default_rule_paths, expand_rule_paths
 
 DEFAULT_SERVICE_NAME = "sigmatch"
-SERVICE_DISPLAY_NAME = "sigmatch Sysmon Sigma matcher"
+SERVICE_DISPLAY_NAME = "Kestrel background service"
 SERVICE_DESCRIPTION = (
-    "Matches SigmaHQ rules against live Microsoft Sysmon events and streams "
-    "alerts to the sigmatch desktop UI, the Windows event log and a JSONL file."
+    "Listens to live Sysmon events, matches against sigma rules and sends "
+    "alerts to the Kestrel desktop UI, the Windows event log and a JSONL file."
 )
 SERVICE_CLASS_STRING = "sigmatch.windows_service.SigmatchService"
 
