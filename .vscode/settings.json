@@ -1,0 +1,8 @@
+{
+	"git.autofetch": "all",
+	"git.confirmSync": false,
+	"git.enableSmartCommit": true,
+	"git.ignoreRebaseWarning": true,
+	"git.pruneOnFetch": true,
+	"git.rebaseWhenSync": true,
+}
