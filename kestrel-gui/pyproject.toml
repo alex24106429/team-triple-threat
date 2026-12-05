@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kestrel-gui"
+version = "1.0.0"
+description = "Main end-user GUI for Kestrel"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "PyQt6>=6.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.gui-scripts]
+kestrel-gui = "kestrel_gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["kestrel_gui*"]
+
+[tool.setuptools.package-data]
+kestrel_gui = ["assets/*.ico", "assets/*.png"]
