@@ -144,6 +144,60 @@ def ensure_sysmon_service() -> None:
     )
 
 
+_PID_SESSION = re.compile(r"^sigmatch-sysmon-(\d+)(?:-\d+)?$")
+
+
+def _process_alive(pid: int) -> bool:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        # Access denied still means the process exists.
+        return ctypes.get_last_error() == 5
+    try:
+        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def stop_orphaned_sessions() -> list[str]:
+    """Stop ``sigmatch-sysmon-<pid>`` ETW sessions whose process has exited.
+
+    A foreground run that is killed leaves its real-time session behind with
+    no consumer.  Its buffers fill up, Sysmon's EventWrite starts failing
+    (event 255, "Not enough memory resources") and other sessions can stop
+    receiving events.  Best effort: errors are ignored.
+    """
+
+    if sys.platform != "win32":
+        return []
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        listing = subprocess.run(
+            ["logman", "query", "-ets"],
+            capture_output=True, text=True, timeout=15, creationflags=flags,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    stopped = []
+    for line in listing.splitlines():
+        parts = line.split()
+        match = _PID_SESSION.match(parts[0]) if parts else None
+        if not match or _process_alive(int(match.group(1))):
+            continue
+        try:
+            subprocess.run(
+                ["logman", "stop", parts[0], "-ets"],
+                capture_output=True, text=True, timeout=15, creationflags=flags,
+            )
+            stopped.append(parts[0])
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return stopped
+
+
 class EtwSource:
     """Real-time Sysmon events consumed from the Sysmon ETW provider.
 
@@ -192,6 +246,7 @@ class EtwSource:
                 f"not {self._channel!r}"
             )
         ensure_sysmon_service()
+        stop_orphaned_sessions()
 
         etw_session, etw_provider = _etw_types()
         self._computer = os.environ.get("COMPUTERNAME", "")
