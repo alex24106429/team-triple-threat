@@ -5,4 +5,5 @@
 	"git.ignoreRebaseWarning": true,
 	"git.pruneOnFetch": true,
 	"git.rebaseWhenSync": true,
+    "git.replaceTagsWhenPull": true
 }
