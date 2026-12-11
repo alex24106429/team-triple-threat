@@ -14,7 +14,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-gui = ["PyQt6>=6.7"]
 # Required for `sigmatch service ...` (the headless Windows service).
 service = ["pywin32>=306; platform_system == 'Windows'"]
 # Required for `sigmatch run` and the service to consume Sysmon ETW.
@@ -24,11 +23,5 @@ etw = ["pyetwkit>=3.2"]
 sigmatch = "sigmatch.cli:main"
 sigmatch-service = "sigmatch.windows_service:main"
 
-[project.gui-scripts]
-sigmatch-gui = "sigmatch_gui.app:main"
-
 [tool.setuptools.packages.find]
-include = ["sigmatch*", "sigmatch_gui*"]
-
-[tool.setuptools.package-data]
-sigmatch_gui = ["assets/*.ico", "assets/*.png", "*.manifest"]
+include = ["sigmatch*"]

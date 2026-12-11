@@ -10,9 +10,11 @@ The project is split into two independent halves:
 * **`sigmatch/`** - the headless rule engine and Windows service.  It owns the
   only ETW session and the only compiled `RuleSet` on the machine.  It has no
   PyQt6 dependency.
-* **`sigmatch_gui/`** - a standalone PyQt6 desktop UI.  It has no PyYAML,
+* **`sigmatch-gui/`** - a standalone PyQt6 desktop UI.  It has no PyYAML,
   pyetwkit or rule-engine dependency; it only speaks newline-delimited JSON to
-  the service over a secured Windows named pipe.
+  the service over a secured Windows named pipe.  It lives in the sibling
+  [`sigmatch-gui`](../sigmatch-gui) directory; see its
+  [README](../sigmatch-gui/README.md).
 
 ## Features
 
@@ -47,7 +49,9 @@ The project is split into two independent halves:
 * `pyetwkit` for live ETW (`pip install pyetwkit`; prebuilt wheels exist for
   64-bit CPython 3.10-3.14).
 * `pywin32` for `sigmatch service ...` and the Windows event log sink.
-* `PyQt6` for the desktop UI.
+
+The desktop GUI has its own dependencies; see
+[`sigmatch-gui/README.md`](../sigmatch-gui/README.md).
 
 `sigmatch` no longer downloads or installs Sysmon at runtime.  Install Sysmon
 from Sysinternals and start its service (`Sysmon64` or `Sysmon`) first; see
@@ -58,7 +62,7 @@ from Sysinternals and start its service (`Sysmon64` or `Sysmon`) first; see
 ```powershell
 python -m pip install -r requirements.txt
 # or install the package with the extras you need
-python -m pip install -e ".[service,gui,etw]"
+python -m pip install -e ".[service,etw]"
 ```
 
 Reading the Sysmon channel and creating an ETW trace normally requires an
@@ -80,14 +84,6 @@ sigmatch/
   ipc.py             secured named-pipe server + bounded broadcaster
   monitor.py         single source -> ruleset -> sinks + IPC loop
   windows_service.py SigmatchService + SCM management
-
-sigmatch_gui/
-  app.py             strict elevation + QApplication startup
-  client.py          named-pipe client (reconnect, retry, server check)
-  models.py          IPC DTOs, EventTableModel, EventFilterProxyModel
-  render.py          EVENT_NAMES, event_summary, render_event_xml
-  window.py          MainWindow, Banner, details, tray notifications
-  assets/            icon.ico, icon.png
 ```
 
 The service is the only process that reads ETW and compiles Sigma rules.  The
@@ -95,43 +91,12 @@ GUI can be closed and reopened without affecting monitoring or durable alerts.
 
 ## Desktop UI
 
-The UI connects to the running service and shows every live Sysmon event plus
-the Sigma rules it matched.  It supports an "Only events with Sigma matches"
-filter, event fields, matched-rule details, reconstructed raw XML, status
-totals, loading progress, error banners with **Retry**, and high/critical tray
-notifications.
-
-```powershell
-python sigmatch_gui.py
-# or, after an editable install:
-sigmatch-gui
-```
-
-The GUI always requests administrator rights through User Account Control.  It
-never displays the window or connects to the pipe unelevated; there is no
-`--no-elevate` escape hatch.  If UAC is cancelled, it exits.
-
-The installed service runs as `NT AUTHORITY\SYSTEM`; the GUI verifies that the
-pipe server is SYSTEM (SID `S-1-5-18`) before trusting it.  Use
-`--server-account SID` if the service runs under a different account.  For
-development with `python -m sigmatch run` (which runs as an elevated
-administrator, not SYSTEM), start the GUI with `--allow-elevated-server`.
-
-If the service is not running, the GUI shows an inline error with **Retry** and
-keeps trying to reconnect.
-
-### Packaging the GUI
-
-`sigmatch_gui/sigmatch-gui.spec` builds a standalone `sigmatch-gui.exe` with the
-`requireAdministrator` manifest in `sigmatch_gui/sigmatch-gui.manifest`.  Sign
-the binary, install it under an admin-write-only directory such as
-`C:\Program Files\sigmatch\`, and point `ServiceConfig.allowed_gui_exe` /
-`gui_thumbprint` at it.
-
-```powershell
-python -m pip install pyinstaller
-pyinstaller sigmatch_gui/sigmatch-gui.spec
-```
+The PyQt6 desktop UI is a separate package in the sibling
+[`sigmatch-gui`](../sigmatch-gui) directory.  It connects to the service pipe,
+shows every live Sysmon event and the Sigma rules it matched, and handles the
+strict elevation and pipe-server verification described below.  See
+[`sigmatch-gui/README.md`](../sigmatch-gui/README.md) for running, testing and
+packaging it.
 
 ## Windows service (headless)
 
@@ -356,24 +321,23 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-Most tests run fast in pure Python without administrator rights, ETW, Sysmon or
-PyQt6:
+Most tests run fast in pure Python without administrator rights, ETW or Sysmon:
 
 * `tests/test_monitor.py` - `FakeEventSource`, fake sinks/IPC, stats,
   `max_events`, shutdown and per-sink error isolation.
 * `tests/test_config.py`, `tests/test_sinks.py`, `tests/test_ipc.py` -
   configuration, formatting, JSONL/event-log sinks, IPC framing, bounded-queue
   backpressure and security constants.
-* `tests/gui/test_gui.py` - the PyQt6 window driven by synthetic `hello`,
-  `progress`, `status` and `event` payloads (table rows, matched-only filter,
-  severity colours, details tabs, raw XML, banners, tray notifications).
+The PyQt6 GUI has its own test suite in
+[`../sigmatch-gui/tests/test_gui.py`](../sigmatch-gui/tests/test_gui.py); see
+[`sigmatch-gui/README.md`](../sigmatch-gui/README.md).
 
 Optional elevated end-to-end tests:
 
 ```powershell
 # Real ETW + Sysmon + GUI named pipe
 $env:SIGMATCH_RUN_LIVE_TESTS = "1"
-python -m pytest tests/gui/test_gui.py -q
+python -m pytest ../sigmatch-gui/tests/test_gui.py -q
 
 # Install, start, alert, restart and remove a temporary Windows service
 $env:SIGMATCH_RUN_SERVICE_TEST = "1"

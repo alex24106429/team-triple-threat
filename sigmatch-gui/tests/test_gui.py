@@ -665,8 +665,8 @@ def test_auto_start_starts_the_client(qapp):
 def test_elevation_command_quotes_paths():
     executable, parameters, cwd = _elevation_command(["--pipe-name", r"\\.\pipe\x"])
     assert executable == sys.executable
-    assert "sigmatch_gui.py" in parameters or "-m sigmatch_gui" in parameters
-    assert "sigmatch_gui" in parameters
+    assert "sigmatch-gui.py" in parameters or "-m sigmatch_gui" in parameters
+    assert "sigmatch-gui" in parameters or "sigmatch_gui" in parameters
     assert "--elevation-attempted" in parameters
     assert cwd == os.getcwd()
 
@@ -800,7 +800,9 @@ def test_live_window_end_to_end(qapp, tmp_path):
     from sigmatch.sources import EtwSource
     from sigmatch_gui.client import PipeClient
 
-    live_rules = Path(__file__).resolve().parents[1] / "live_rules"
+    live_rules = (
+        Path(__file__).resolve().parents[2] / "sigmatch" / "tests" / "live_rules"
+    )
     if not live_rules.is_dir():
         pytest.skip("live rule fixtures are not available")
 

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sigmatch-gui"
+version = "1.2.0"
+description = "Standalone PyQt6 desktop UI for sigmatch"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "PyQt6>=6.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.gui-scripts]
+sigmatch-gui = "sigmatch_gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["sigmatch_gui*"]
+
+[tool.setuptools.package-data]
+sigmatch_gui = ["assets/*.ico", "assets/*.png"]

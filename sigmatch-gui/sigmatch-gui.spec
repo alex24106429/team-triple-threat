@@ -1,8 +1,8 @@
 # PyInstaller spec for the hardened sigmatch GUI.
 #
-# Build from the repository root:
+# Build from this directory:
 #   python -m pip install pyinstaller
-#   pyinstaller sigmatch_gui/sigmatch-gui.spec
+#   pyinstaller sigmatch-gui.spec
 #
 # The manifest requests administrator rights (requireAdministrator) so the
 # packaged binary never runs unelevated.  Sign the resulting executable and
@@ -10,18 +10,25 @@
 
 from pathlib import Path
 
-ROOT = Path(SPECPATH).resolve().parent
+ROOT = Path(SPECPATH).resolve()
 PACKAGE = ROOT / "sigmatch_gui"
 
 a = Analysis(
-    [str(ROOT / "sigmatch_gui.py")],
+    [str(ROOT / "sigmatch-gui.py")],
     pathex=[str(ROOT)],
     binaries=[],
     datas=[(str(PACKAGE / "assets" / "icon.ico"), "sigmatch_gui/assets")],
     hiddenimports=[],
     hookspath=[],
     runtime_hooks=[],
-    excludes=["sigmatch", "yaml", "pyetwkit", "win32evtlog", "win32evtlogutil"],
+    excludes=[
+        "sigmatch",
+        "yaml",
+        "pyetwkit",
+        "win32evtlog",
+        "win32evtlogutil",
+        "win32api",
+    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
@@ -39,5 +46,5 @@ exe = EXE(
     upx=False,
     console=False,
     icon=str(PACKAGE / "assets" / "icon.ico"),
-    manifest=str(PACKAGE / "sigmatch-gui.manifest"),
+    manifest=str(ROOT / "sigmatch-gui.manifest"),
 )

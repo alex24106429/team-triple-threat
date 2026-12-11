@@ -1,4 +1,4 @@
-name: Build GUI Executable
+name: Build Sigmatch GUI Executable
 
 on:
   push:
@@ -6,19 +6,17 @@ on:
     tags:
       - "v*"
     paths:
-      - "sigmatch/sigmatch_gui/**"
-      - "sigmatch/sigmatch_gui.py"
+      - "sigmatch-gui/**"
       - ".github/workflows/build-gui.yml"
   pull_request:
     paths:
-      - "sigmatch/sigmatch_gui/**"
-      - "sigmatch/sigmatch_gui.py"
+      - "sigmatch-gui/**"
       - ".github/workflows/build-gui.yml"
   workflow_dispatch:
 
 defaults:
   run:
-    working-directory: sigmatch
+    working-directory: sigmatch-gui
 
 jobs:
   build-gui:
@@ -34,20 +32,20 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      - name: Install GUI and PyInstaller dependencies
+      - name: Install Sigmatch GUI and PyInstaller dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install "PyQt6>=6.7" pyinstaller
 
       - name: Build sigmatch-gui.exe
-        run: pyinstaller sigmatch_gui/sigmatch-gui.spec
+        run: pyinstaller sigmatch-gui.spec
 
-      - name: Upload GUI artifact
+      - name: Upload Sigmatch GUI artifact
         uses: actions/upload-artifact@v4
         with:
           name: sigmatch-gui-windows-x64
           path: |
-            sigmatch/dist/sigmatch-gui.exe
+            sigmatch-gui/dist/sigmatch-gui.exe
 
       - name: Update rolling tag on branch push
         if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
@@ -66,4 +64,4 @@ jobs:
           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Latest Sigmatch GUI Build' }}
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
           files: |
-            sigmatch/dist/sigmatch-gui.exe
+            sigmatch-gui/dist/sigmatch-gui.exe

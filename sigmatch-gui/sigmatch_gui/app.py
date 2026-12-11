@@ -88,7 +88,7 @@ def _elevation_command(argv: Sequence[str]) -> tuple[str, str, str]:
     if getattr(sys, "frozen", False):
         return sys.executable, subprocess.list2cmdline(extra), cwd
 
-    launcher = Path(__file__).resolve().parent.parent / "sigmatch_gui.py"
+    launcher = Path(__file__).resolve().parent.parent / "sigmatch-gui.py"
     if launcher.is_file():
         return (
             sys.executable,

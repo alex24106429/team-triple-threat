@@ -24,6 +24,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          python -m pip install "PyQt6>=6.7"
 
       - name: Verify administrator token
         shell: pwsh
@@ -48,13 +49,13 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           python -m pytest tests/test_ipc.py -v
-          python -m pytest tests/gui/test_gui.py -v
+          python -m pytest ../sigmatch-gui/tests/test_gui.py -v
 
       - name: Run live ETW + GUI E2E test
         env:
           QT_QPA_PLATFORM: offscreen
           SIGMATCH_RUN_LIVE_TESTS: "1"
-        run: python -m pytest tests/gui/test_gui.py -v -k test_live_window_end_to_end
+        run: python -m pytest ../sigmatch-gui/tests/test_gui.py -v -k test_live_window_end_to_end
 
       - name: Run Windows SCM service E2E test
         env:
