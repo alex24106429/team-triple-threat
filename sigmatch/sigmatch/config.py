@@ -374,6 +374,23 @@ def write_service_config(path: str | Path, config: ServiceConfig) -> Path:
     return config_path
 
 
+def _unmap_network_drive(path: str) -> str:
+    r"""Replace a mapped drive letter (e.g. ``Z:``) with its UNC path.
+
+    Drive mappings belong to the interactive logon session, so a service
+    running as LocalSystem cannot see them.  ``Path.resolve`` follows the
+    mapping to ``\\server\share\...``, which every account can reach.
+    """
+
+    if os.name != "nt" or path.startswith("\\\\"):
+        return path
+    try:
+        resolved = str(Path(path).resolve(strict=True))
+    except OSError:
+        return path
+    return resolved if resolved.startswith("\\\\") else path
+
+
 def _flatten_rule_args(values: Sequence[Sequence[str]] | None) -> list[str]:
     if not values:
         return []
@@ -411,6 +428,7 @@ def build_service_config(args: Any, service_name: str) -> ServiceConfig:
         ),
     )
     normalize_config_paths(config, base=Path.cwd())
+    config.rules = [_unmap_network_drive(path) for path in config.rules]
     _validate_config(config)
 
     expanded = expand_rule_paths(config.rules, all_rule_sets=config.all_rule_sets)
