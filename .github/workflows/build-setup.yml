@@ -1,0 +1,98 @@
+name: Build Kestrel Setup
+
+on:
+  push:
+    branches: [main, master]
+    tags:
+      - "v*"
+    paths:
+      - "installer/**"
+      - "kestrel-gui/**"
+      - "sigmatch/sigmatch/**"
+      - "sigmatch/config/**"
+      - "sigmatch/sigma/**"
+      - "sigmatch/pyproject.toml"
+      - "sigmatch/requirements.txt"
+      - ".github/workflows/build-setup.yml"
+  pull_request:
+    paths:
+      - "installer/**"
+      - "kestrel-gui/**"
+      - "sigmatch/sigmatch/**"
+      - "sigmatch/config/**"
+      - "sigmatch/sigma/**"
+      - "sigmatch/pyproject.toml"
+      - "sigmatch/requirements.txt"
+      - ".github/workflows/build-setup.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: kestrel-setup-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-setup:
+    name: Build KestrelSetup.exe
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PyQt6>=6.7" "PyYAML>=6.0" "pyetwkit>=3.2" "pywin32>=306" pyinstaller
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build self-contained Kestrel setup
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File installer/build.ps1
+          if (-not (Test-Path "installer/dist/KestrelSetup.exe")) {
+            throw "KestrelSetup.exe was not produced"
+          }
+          Get-Item "installer/dist/KestrelSetup.exe" | Format-List FullName,Length,LastWriteTime
+
+      - name: Upload Kestrel setup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-setup-windows-x64
+          path: |
+            installer/dist/KestrelSetup.exe
+          if-no-files-found: error
+
+      - name: Update rolling tag on branch push
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest ${{ github.sha }}
+          git push -f origin refs/tags/latest
+
+      - name: Create or update GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Latest Kestrel Setup Build' }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          files: |
+            installer/dist/KestrelSetup.exe
