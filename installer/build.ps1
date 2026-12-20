@@ -3,8 +3,9 @@
 # Requirements on the build machine:
 #   * Python 3.10+ with PyInstaller, PyQt6, PyYAML, pyetwkit, pywin32
 #   * Inno Setup 6 (ISCC.exe)
-#   * Network access on the first run to fetch Sysmon64.exe (or place it at
-#     installer/vendor/Sysmon64.exe)
+#   * Network access on the first run to download Sysmon64.exe from
+#     https://live.sysinternals.com/sysmon64.exe (cached at
+#     installer/vendor/Sysmon64.exe, which is git-ignored)
 #
 # Run from an elevated PowerShell prompt in the repository root:
 #   powershell -ExecutionPolicy Bypass -File installer/build.ps1
@@ -34,19 +35,11 @@ function Ensure-Sysmon {
     $target = Join-Path $VendorDir "Sysmon64.exe"
     if (Test-Path $target) { return $target }
 
-    $local = "C:\Windows\Sysmon64.exe"
-    if (Test-Path $local) {
-        Copy-Item $local $target -Force
-        return $target
-    }
-
     Write-Host "Downloading Sysmon from Sysinternals..."
-    $zip = Join-Path $env:TEMP "Sysmon.zip"
-    $extract = Join-Path $env:TEMP "SysmonDownload"
-    New-Item -ItemType Directory -Force -Path $extract | Out-Null
-    Invoke-WebRequest -Uri "https://download.sysinternals.com/files/Sysmon.zip" -OutFile $zip -UseBasicParsing
-    Expand-Archive -Path $zip -DestinationPath $extract -Force
-    Copy-Item (Join-Path $extract "Sysmon64.exe") $target -Force
+    Invoke-WebRequest -Uri "https://live.sysinternals.com/sysmon64.exe" -OutFile $target -UseBasicParsing
+    if (-not (Test-Path $target) -or (Get-Item $target).Length -eq 0) {
+        throw "Failed to download Sysmon64.exe from Sysinternals"
+    }
     return $target
 }
 

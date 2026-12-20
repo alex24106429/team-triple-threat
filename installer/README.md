@@ -45,8 +45,9 @@ C:\ProgramData\sigmatch\
 ## Build
 
 Requires Python 3.10+ with `PyInstaller`, `PyQt6`, `PyYAML`, `pyetwkit` and
-`pywin32`, plus Inno Setup 6 (`ISCC.exe`).  `installer/vendor/Sysmon64.exe` is
-checked in; if missing, the build script downloads it from Sysinternals.
+`pywin32`, plus Inno Setup 6 (`ISCC.exe`).  The build script downloads
+`Sysmon64.exe` from `https://live.sysinternals.com/sysmon64.exe` into the
+git-ignored `installer/vendor/` directory when it is not already present.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
