@@ -42,6 +42,7 @@ from .config import (
     write_service_config,
 )
 from .ipc import PipeServer
+from .llm_settings import LLMSettingsStore
 from .monitor import Monitor, MonitorStats
 from .rules import LoadResult, RuleSet, expand_rule_paths, load_rules
 from .sinks import EventLogSink, JsonlSink
@@ -263,6 +264,7 @@ def run_service(
     """Run the service loop until stopped, reloading after a GUI retry."""
 
     retry_event = threading.Event()
+    settings_store = LLMSettingsStore(service_name=config.service_name)
     pipe = PipeServer(
         pipe_name=config.pipe_name,
         queue_size=config.pipe_queue_size,
@@ -273,6 +275,8 @@ def run_service(
         allow_dev_gui=config.allow_dev_gui,
         token_path=config.gui_token_path,
         on_retry=retry_event.set,
+        on_settings_get=settings_store.public,
+        on_settings_set=settings_store.update,
         logger=logger,
     )
     exit_code = 0

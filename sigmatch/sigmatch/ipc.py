@@ -326,6 +326,50 @@ def is_retry_message(message: Mapping[str, Any]) -> bool:
     return str(message.get("type") or "").casefold() == "retry"
 
 
+def is_settings_get_message(message: Mapping[str, Any]) -> bool:
+    return str(message.get("type") or "").casefold() == "settings_get"
+
+
+def is_settings_set_message(message: Mapping[str, Any]) -> bool:
+    return str(message.get("type") or "").casefold() == "settings_set"
+
+
+def settings_response_payload(
+    request_id: Any,
+    *,
+    ok: bool,
+    settings: Mapping[str, Any] | None = None,
+    error: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a GUI-bound settings response that can never carry credentials.
+
+    Only the explicit public fields are copied.  Even if a callback accidentally
+    includes an ``api_key`` field, it is dropped here before serialisation.
+    """
+
+    payload: dict[str, Any] = {
+        "type": "settings",
+        "request_id": str(request_id) if request_id is not None else "",
+        "ok": bool(ok),
+    }
+    if ok:
+        source = settings if isinstance(settings, Mapping) else {}
+        payload["settings"] = {
+            "base_url": str(source.get("base_url") or ""),
+            "model": str(source.get("model") or ""),
+            "api_key_configured": bool(
+                source.get("api_key_configured", source.get("has_api_key", False))
+            ),
+        }
+    else:
+        source_error = error if isinstance(error, Mapping) else {}
+        payload["error"] = {
+            "title": str(source_error.get("title") or "LLM settings error"),
+            "message": str(source_error.get("message") or ""),
+        }
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # Windows API plumbing
 # ---------------------------------------------------------------------------
@@ -1043,6 +1087,10 @@ class PipeServer:
         allow_dev_gui: bool = False,
         token_path: str | Path | None = None,
         on_retry: Callable[[], None] | None = None,
+        on_settings_get: Callable[[], Mapping[str, Any]] | None = None,
+        on_settings_set: (
+            Callable[[Mapping[str, Any]], Mapping[str, Any]] | None
+        ) = None,
         logger: logging.Logger | None = None,
         enabled: bool = True,
     ) -> None:
@@ -1053,6 +1101,8 @@ class PipeServer:
         self.allow_dev_gui = bool(allow_dev_gui)
         self.token_path = Path(token_path) if token_path else None
         self.on_retry = on_retry
+        self.on_settings_get = on_settings_get
+        self.on_settings_set = on_settings_set
         self.logger = logger or logging.getLogger("sigmatch.ipc")
         self._enabled = bool(enabled) and sys.platform == "win32"
         self._queue = BoundedEventQueue(queue_size)
@@ -1521,13 +1571,130 @@ class PipeServer:
                     self._client_done.set()
                     return
                 for message in decoder.feed(buffer.raw[: read.value]):
-                    if is_retry_message(message) and self.on_retry is not None:
-                        try:
-                            self.on_retry()
-                        except Exception:
-                            self.logger.exception("retry callback failed")
+                    self._handle_client_message(message)
         finally:
             self._unregister_thread("reader", thread_handle)
+
+    def _handle_client_message(self, message: Mapping[str, Any]) -> None:
+        """Dispatch one GUI -> service control message."""
+
+        if is_retry_message(message):
+            if self.on_retry is not None:
+                try:
+                    self.on_retry()
+                except Exception:
+                    self.logger.exception("retry callback failed")
+            return
+        if is_settings_get_message(message):
+            request_id = message.get("request_id")
+            if self.on_settings_get is None:
+                self._queue.put(
+                    settings_response_payload(
+                        request_id,
+                        ok=False,
+                        error={
+                            "title": "LLM settings unavailable",
+                            "message": "This service does not expose LLM settings.",
+                        },
+                    )
+                )
+                return
+            try:
+                public = self.on_settings_get()
+            except ValueError as exc:
+                self.logger.warning("cannot load LLM settings: %s", exc)
+                self._queue.put(
+                    settings_response_payload(
+                        request_id,
+                        ok=False,
+                        error={
+                            "title": "Cannot load LLM settings",
+                            "message": str(exc)
+                            or "The stored LLM settings could not be loaded.",
+                        },
+                    )
+                )
+                return
+            except Exception as exc:
+                self.logger.warning(
+                    "cannot load LLM settings (%s)", type(exc).__name__
+                )
+                self._queue.put(
+                    settings_response_payload(
+                        request_id,
+                        ok=False,
+                        error={
+                            "title": "Cannot load LLM settings",
+                            "message": "The stored LLM settings could not be loaded.",
+                        },
+                    )
+                )
+                return
+            self._queue.put(
+                settings_response_payload(request_id, ok=True, settings=public)
+            )
+            return
+        if is_settings_set_message(message):
+            request_id = message.get("request_id")
+            values = message.get("settings")
+            if not isinstance(values, Mapping):
+                self._queue.put(
+                    settings_response_payload(
+                        request_id,
+                        ok=False,
+                        error={
+                            "title": "Cannot save LLM settings",
+                            "message": "The settings update must be a JSON object.",
+                        },
+                    )
+                )
+                return
+            if self.on_settings_set is None:
+                self._queue.put(
+                    settings_response_payload(
+                        request_id,
+                        ok=False,
+                        error={
+                            "title": "LLM settings unavailable",
+                            "message": "This service does not expose LLM settings.",
+                        },
+                    )
+                )
+                return
+            try:
+                public = self.on_settings_set(values)
+            except ValueError as exc:
+                self.logger.warning("cannot save LLM settings: %s", exc)
+                self._queue.put(
+                    settings_response_payload(
+                        request_id,
+                        ok=False,
+                        error={
+                            "title": "Cannot save LLM settings",
+                            "message": str(exc)
+                            or "The LLM settings could not be saved.",
+                        },
+                    )
+                )
+                return
+            except Exception as exc:
+                self.logger.warning(
+                    "cannot save LLM settings (%s)", type(exc).__name__
+                )
+                self._queue.put(
+                    settings_response_payload(
+                        request_id,
+                        ok=False,
+                        error={
+                            "title": "Cannot save LLM settings",
+                            "message": "The LLM settings could not be saved.",
+                        },
+                    )
+                )
+                return
+            self._queue.put(
+                settings_response_payload(request_id, ok=True, settings=public)
+            )
 
     def _write_all(self, handle: Any, data: bytes) -> None:
         api = _win32_api()

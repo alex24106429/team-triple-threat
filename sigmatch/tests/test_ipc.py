@@ -26,9 +26,12 @@ from sigmatch.ipc import (
     event_payload,
     hello_payload,
     is_retry_message,
+    is_settings_get_message,
+    is_settings_set_message,
     problem_payload,
     progress_payload,
     rule_payload,
+    settings_response_payload,
     status_payload,
 )
 
@@ -253,3 +256,133 @@ def test_windows_security_attributes_can_be_created():
         import ctypes
 
         ctypes.windll.kernel32.LocalFree(descriptor)
+
+
+def test_settings_message_helpers_and_response_strips_credentials():
+    assert is_settings_get_message({"type": "settings_get"})
+    assert not is_settings_get_message({"type": "settings_set"})
+    assert is_settings_set_message({"type": "settings_set"})
+    payload = settings_response_payload(
+        "req-1",
+        ok=True,
+        settings={
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-6-luna",
+            "api_key_configured": True,
+            "api_key": "sk-must-not-leave-service",
+            "clear_api_key": True,
+        },
+    )
+    assert payload == {
+        "type": "settings",
+        "request_id": "req-1",
+        "ok": True,
+        "settings": {
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-6-luna",
+            "api_key_configured": True,
+        },
+    }
+    assert "sk-must-not-leave-service" not in str(payload)
+    error = settings_response_payload(
+        "req-2",
+        ok=False,
+        error={"title": "Cannot save", "message": "Base URL is required."},
+    )
+    assert error == {
+        "type": "settings",
+        "request_id": "req-2",
+        "ok": False,
+        "error": {
+            "title": "Cannot save",
+            "message": "Base URL is required.",
+        },
+    }
+
+
+def test_pipe_server_dispatches_settings_without_echoing_secrets():
+    stored = {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-6-luna",
+        "api_key_configured": True,
+    }
+    received = []
+
+    def on_get():
+        # Even a buggy callback returning a secret must be sanitised.
+        return {**stored, "api_key": "sk-get-secret"}
+
+    def on_set(values):
+        received.append(dict(values))
+        return {**stored, "api_key": "sk-set-secret"}
+
+    server = PipeServer(enabled=False)
+    server.on_settings_get = on_get
+    server.on_settings_set = on_set
+    server._handle_client_message({"type": "settings_get", "request_id": "g1"})
+    response = server._queue.get(timeout=0.1)
+    assert response is not None
+    assert response["ok"] is True
+    assert response["request_id"] == "g1"
+    assert response["settings"] == stored
+    assert "sk-get-secret" not in str(response)
+    assert "api_key" not in response["settings"]
+
+    server._handle_client_message(
+        {
+            "type": "settings_set",
+            "request_id": "s1",
+            "settings": {
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-6-luna",
+                "api_key": "sk-incoming",
+            },
+        }
+    )
+    response = server._queue.get(timeout=0.1)
+    assert received[-1]["api_key"] == "sk-incoming"
+    assert response["ok"] is True
+    assert response["settings"] == stored
+    assert "sk-set-secret" not in str(response)
+    assert "sk-incoming" not in str(response)
+
+
+def test_pipe_server_settings_errors_are_safe():
+    server = PipeServer(enabled=False)
+    server._handle_client_message({"type": "settings_get", "request_id": "missing"})
+    response = server._queue.get(timeout=0.1)
+    assert response is not None
+    assert response["ok"] is False
+    assert "does not expose" in response["error"]["message"]
+
+    server.on_settings_set = lambda values: (_ for _ in ()).throw(
+        ValueError("Model is required.")
+    )
+    server._handle_client_message(
+        {
+            "type": "settings_set",
+            "request_id": "bad",
+            "settings": {"base_url": "https://api.openai.com/v1", "model": ""},
+        }
+    )
+    response = server._queue.get(timeout=0.1)
+    assert response is not None
+    assert response["ok"] is False
+    assert response["error"]["message"] == "Model is required."
+
+    def unexpected(values):
+        raise RuntimeError("internal detail with sk-secret")
+
+    server.on_settings_set = unexpected
+    server._handle_client_message(
+        {
+            "type": "settings_set",
+            "request_id": "boom",
+            "settings": {"base_url": "https://api.openai.com/v1", "model": "m"},
+        }
+    )
+    response = server._queue.get(timeout=0.1)
+    assert response is not None
+    assert response["ok"] is False
+    assert "sk-secret" not in str(response)
+    assert "internal detail" not in str(response)

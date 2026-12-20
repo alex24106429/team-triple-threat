@@ -12,7 +12,6 @@ from PyQt6.QtCore import QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction, QFont, QGuiApplication, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
@@ -47,6 +46,8 @@ from .render import (
     format_alert_text,
     local_timestamp,
 )
+from .settings import Preferences, ScheduledTaskAutostart
+from .settings_dialog import SettingsDialog
 
 ACCENT_RED = "#c50f1f"
 ACCENT_AMBER = "#ca5010"
@@ -708,6 +709,7 @@ class TrayController(QWidget):
         self.tray: QSystemTrayIcon | None = None
         self.menu: QMenu | None = None
         self.open_action: QAction | None = None
+        self.settings_action: QAction | None = None
         self.notifications_action: QAction | None = None
         self.clear_action: QAction | None = None
         self.quit_action: QAction | None = None
@@ -723,10 +725,8 @@ class TrayController(QWidget):
             self.menu = QMenu()
             self.open_action = self.menu.addAction("Open Kestrel")
             self.open_action.triggered.connect(window.show_window)
-            self.notifications_action = self.menu.addAction("Pause notifications")
-            self.notifications_action.setCheckable(True)
-            self.notifications_action.setChecked(False)
-            self.notifications_action.toggled.connect(self._pause_toggled)
+            self.settings_action = self.menu.addAction("Settings…")
+            self.settings_action.triggered.connect(window.open_settings)
             self.clear_action = self.menu.addAction("Clear alerts")
             self.clear_action.triggered.connect(window.clear_alerts)
             self.menu.addSeparator()
@@ -752,9 +752,6 @@ class TrayController(QWidget):
             QSystemTrayIcon.ActivationReason.DoubleClick,
         ):
             self.window.show_window()
-
-    def _pause_toggled(self, paused: bool) -> None:
-        self.window._set_notifications_enabled(not paused)
 
     def set_notifications_enabled(self, enabled: bool) -> None:
         if self.notifications_action is None:
@@ -834,6 +831,8 @@ class KestrelWindow(QWidget):
         *,
         auto_start: bool = True,
         feed: AlertFeedModel | None = None,
+        preferences: Preferences | None = None,
+        autostart: ScheduledTaskAutostart | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -851,6 +850,8 @@ class KestrelWindow(QWidget):
         self._feed = feed or AlertFeedModel(self)
         self._model = self._feed
         self._feed_model = self._feed
+        self._preferences = preferences or Preferences()
+        self._autostart = autostart or ScheduledTaskAutostart()
         self._cards: dict[str, AlertCard] = {}
         self._closing = False
         self._quitting = False
@@ -859,8 +860,19 @@ class KestrelWindow(QWidget):
         self._burst_active = False
         self._burst_started = 0.0
         self._burst_buffer: list[AlertItem] = []
+        try:
+            self._initial_notifications = self._preferences.notifications_enabled()
+        except Exception:
+            self._initial_notifications = True
 
         self._build_ui()
+        self._settings_dialog = SettingsDialog(
+            self, autostart=self._autostart, parent=self
+        )
+        self._notify_checkbox = self._settings_dialog.notifications_checkbox
+        self._notify_checkbox.blockSignals(True)
+        self._notify_checkbox.setChecked(self._initial_notifications)
+        self._notify_checkbox.blockSignals(False)
         self._tray_controller = TrayController(self, self)
         self._tray = self._tray_controller.tray
         self._tray_available = self._tray_controller.available
@@ -875,6 +887,7 @@ class KestrelWindow(QWidget):
         self._feed.unread_changed.connect(self._unread_changed)
         self._status_card.retry_requested.connect(self._retry)
         self._notify_checkbox.toggled.connect(self._notifications_toggled)
+        self._settings_button.clicked.connect(self.open_settings)
         self._clear_button.clicked.connect(self.clear_alerts)
 
         self._client.message.connect(self._ipc_message)
@@ -909,12 +922,11 @@ class KestrelWindow(QWidget):
         self._alerts_label.setFont(alerts_font)
         controls.addWidget(self._alerts_label, 1)
 
-        self._notify_checkbox = QCheckBox("Notifications", self)
-        self._notify_checkbox.setChecked(True)
-        self._notify_checkbox.setToolTip(
-            "Show Windows notifications for high and critical alerts."
-        )
-        controls.addWidget(self._notify_checkbox)
+        self._settings_button = QPushButton("Settings", self)
+        self._settings_button.setObjectName("settingsButton")
+        self._settings_button.setAutoDefault(False)
+        self._settings_button.setToolTip("Open Kestrel settings.")
+        controls.addWidget(self._settings_button)
 
         self._clear_button = QPushButton("Clear", self)
         self._clear_button.setFlat(True)
@@ -980,6 +992,62 @@ class KestrelWindow(QWidget):
 
     def _notifications_enabled(self) -> bool:
         return self.notifications_enabled
+
+    def _is_service_connected(self) -> bool:
+        return bool(getattr(self._client, "connected", False))
+
+    def _persist_notifications(self, enabled: bool) -> None:
+        self._preferences.set_notifications_enabled(bool(enabled))
+
+    @property
+    def settings_dialog(self) -> SettingsDialog:
+        return self._settings_dialog
+
+    def open_settings(self) -> SettingsDialog | None:
+        if self._closing:
+            return None
+        self._settings_dialog.open_dialog()
+        return self._settings_dialog
+
+    def request_settings_get(self, request_id: str | None = None) -> bool:
+        method = getattr(self._client, "request_settings", None)
+        if method is None:
+            method = getattr(self._client, "send_settings_get", None)
+        if method is None:
+            return False
+        try:
+            result = method(request_id)
+        except Exception as exc:
+            self._client_error(str(exc))
+            return False
+        return bool(result)
+
+    def request_settings_save(
+        self,
+        request_id: str | None = None,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        clear_api_key: bool = False,
+    ) -> bool:
+        method = getattr(self._client, "save_settings", None)
+        if method is None:
+            method = getattr(self._client, "send_settings_set", None)
+        if method is None:
+            return False
+        try:
+            result = method(
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                clear_api_key=clear_api_key,
+                request_id=request_id,
+            )
+        except Exception as exc:
+            self._client_error(str(exc))
+            return False
+        return bool(result)
 
     def _update_status(self) -> None:
         self._status_card.update_state(self._service)
@@ -1174,6 +1242,8 @@ class KestrelWindow(QWidget):
             self._handle_status(payload)
         elif kind == "event":
             self._handle_event(payload)
+        elif kind == "settings":
+            self._settings_dialog.handle_settings_response(payload)
 
     def _handle_hello(self, payload: dict[str, Any]) -> None:
         self._service.apply_hello(payload)
@@ -1199,6 +1269,8 @@ class KestrelWindow(QWidget):
         else:
             self._service.disconnected()
         self._update_status()
+        if hasattr(self, "_settings_dialog"):
+            self._settings_dialog.on_connection_changed(connected)
 
     @pyqtSlot(str)
     def _client_error(self, text: str) -> None:

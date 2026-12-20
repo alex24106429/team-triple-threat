@@ -1,6 +1,0 @@
-build/
-__pycache__/
-*.log
-*.out
-dist/kestrel-gui/
-dist/sigmatch-service/

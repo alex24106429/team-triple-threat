@@ -18,7 +18,9 @@ no Python, PyQt, pywin32, pyetwkit or Sysmon preinstalled.
   Start Menu and optional desktop shortcuts.
 * **Automatic GUI startup**: a Task Scheduler task named `Kestrel` runs the GUI
   elevated (`--start-minimized`, tray mode) whenever the installing user logs
-  on, so the administrator-only GUI starts without a UAC prompt.
+  on, so the administrator-only GUI starts without a UAC prompt.  The Kestrel
+  settings window can enable or disable this task without affecting the
+  background service, which still starts automatically.
 * **Apps & Features entry** (`Kestrel`) with a working uninstaller.
 
 The service only accepts connections from the installed `kestrel-gui.exe`
@@ -37,7 +39,7 @@ C:\Program Files\Kestrel\
   uninstall-kestrel.ps1
   unins000.exe
 C:\ProgramData\sigmatch\
-  service.json, service.log, alerts.jsonl
+  service.json, service.log, alerts.jsonl, llm.json (DPAPI-protected LLM settings)
 ```
 
 ## Build

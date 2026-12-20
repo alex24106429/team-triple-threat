@@ -24,6 +24,7 @@ from .config import (
 )
 from .events import SYSMON_CHANNEL
 from .ipc import DEFAULT_PIPE_NAME, PipeServer
+from .llm_settings import LLMSettingsStore
 from .monitor import Monitor, MonitorStats
 from .rules import (
     LoadResult,
@@ -505,12 +506,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if config.json_out:
         sinks.append(JsonlSink(config.json_out, logger=logger))
 
+    settings_store = LLMSettingsStore(service_name=config.service_name)
     pipe = PipeServer(
         pipe_name=config.pipe_name,
         queue_size=config.pipe_queue_size,
         max_instances=config.pipe_max_instances,
         allow_dev_gui=config.allow_dev_gui,
         token_path=config.gui_token_path,
+        on_settings_get=settings_store.public,
+        on_settings_set=settings_store.update,
         logger=logger,
         enabled=not args.no_pipe,
     )

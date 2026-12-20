@@ -178,10 +178,29 @@ Messages are newline-delimited JSON:
 
 * **Service -> GUI:** `hello` (state, rule/file/total counts, optional warning
   or error `Problem`), `progress` (`stage`, `current`, `total`, `path`),
-  `status` (`running`, `error`, totals) and `event` (event fields plus the
-  matched rule metadata).
-* **GUI -> Service:** `retry` (reload rules / restart ETW after an error) and,
-  in dev mode, `auth` with the per-start token.
+  `status` (`running`, `error`, totals), `event` (event fields plus the
+  matched rule metadata) and `settings` (the non-secret LLM settings snapshot:
+  `base_url`, `model`, `api_key_configured`).
+* **GUI -> Service:** `retry` (reload rules / restart ETW after an error),
+  `settings_get` (request the public LLM settings snapshot), `settings_set`
+  (update base URL, model and optionally a replacement API key) and, in dev
+  mode, `auth` with the per-start token.
+
+## Secure LLM provider settings
+
+The service owns the OpenAI-compatible LLM provider configuration (base URL,
+model and API key).  The complete payload is encrypted at rest with Windows
+DPAPI under the service account and written to
+`%ProgramData%\sigmatch\llm.json` (or `llm-<service-name>.json` for named
+service instances) with a SYSTEM/Administrators-only DACL.  The Kestrel GUI
+edits these settings through `settings_get`/`settings_set` on the secured pipe.
+
+The API key is write-only from the GUI's perspective: `settings_get` and
+`settings_set` responses only ever contain `api_key_configured` (a boolean),
+never the stored key.  Sending a blank `api_key` keeps the stored key;
+`clear_api_key: true` removes it.  The service sanitises responses before
+serialisation so credentials cannot cross the IPC boundary even if a callback
+accidentally includes them.
 
 The service never blocks on the GUI: events are pushed through a bounded queue
 (2000 messages by default) that drops the oldest unmatched event first, and

@@ -15,6 +15,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -491,6 +492,49 @@ class PipeClient(QObject):
         if not sent:
             self._wake.set()
         return sent
+
+    def request_settings(self, request_id: str | None = None) -> str | None:
+        """Ask the service for its non-secret LLM settings snapshot."""
+
+        rid = str(request_id) if request_id else uuid.uuid4().hex
+        if not self._send({"type": "settings_get", "request_id": rid}):
+            return None
+        return rid
+
+    def save_settings(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str | None = None,
+        clear_api_key: bool = False,
+        request_id: str | None = None,
+    ) -> str | None:
+        """Send LLM settings to the service.
+
+        The API key is only included when the user entered a replacement; an
+        empty value leaves the service-stored key untouched.  The service never
+        sends the stored key back over the pipe.
+        """
+
+        rid = str(request_id) if request_id else uuid.uuid4().hex
+        settings: dict[str, Any] = {
+            "base_url": str(base_url),
+            "model": str(model),
+        }
+        if clear_api_key:
+            settings["clear_api_key"] = True
+        elif api_key:
+            settings["api_key"] = str(api_key)
+        if not self._send(
+            {"type": "settings_set", "request_id": rid, "settings": settings}
+        ):
+            return None
+        return rid
+
+    # Descriptive aliases used by callers/tests.
+    send_settings_get = request_settings
+    send_settings_set = save_settings
 
     def _send(self, message: dict[str, Any]) -> bool:
         data = (
