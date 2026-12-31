@@ -17,6 +17,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..triage_benchmark.reproducibility import (
+    EXECUTION_MODE_MOCKED_INTEGRATION,
+    sanitize_error_message,
+    sanitize_run_metadata,
+)
 from .models import RunResult
 from .service import BENCHMARKS_DIR
 
@@ -24,6 +29,10 @@ EXPORT_SCHEMA_VERSION = 1
 DRAFT_NOTICE = (
     "Dataset is not verified as frozen (draft or review state unverified); "
     "results are provisional."
+)
+MOCKED_NOTICE = (
+    "MOCKED INTEGRATION RUN ONLY - results were produced with a mock/fake "
+    "predictor and are NOT real AI triage measurements."
 )
 
 
@@ -54,7 +63,10 @@ def build_export_payload(run: RunResult) -> dict[str, Any]:
     prefixes = _scrub_prefixes(run)
     for entry in report.get("cases", []):
         if isinstance(entry.get("error"), str):
-            entry["error"] = _scrub(entry["error"], prefixes)
+            entry["error"] = sanitize_error_message(_scrub(entry["error"], prefixes))
+
+    run_metadata = sanitize_run_metadata(report.get("run_metadata"))
+    is_mocked = run_metadata["execution_mode"] == EXECUTION_MODE_MOCKED_INTEGRATION
 
     return {
         "export_schema_version": EXPORT_SCHEMA_VERSION,
@@ -64,9 +76,11 @@ def build_export_payload(run: RunResult) -> dict[str, Any]:
             "started_at": run.started_at,
             "split": run.config.split,
             "predictor": {"id": run.config.predictor_id, "name": run.predictor_name},
+            "metadata": run_metadata,
         },
         "dataset": run.dataset.to_dict(),
         "draft_notice": DRAFT_NOTICE if run.dataset.is_draft else None,
+        "mocked_notice": MOCKED_NOTICE if is_mocked else None,
         "report": report,
     }
 

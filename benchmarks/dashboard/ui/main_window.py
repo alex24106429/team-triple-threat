@@ -327,8 +327,15 @@ class MainWindow(QMainWindow):
         self.cases.set_rows(rows)
         self.detail.clear()
         self.banner.set_dataset(result.dataset)
+        meta = result.report.get("run_metadata") or {}
+        mode = str(meta.get("execution_mode") or "offline_baseline")
+        mode_tag = (
+            " | MOCKED INTEGRATION (NOT REAL AI)"
+            if mode == "mocked_integration"
+            else (f" | mode {safe_line(mode)}" if mode != "offline_baseline" else "")
+        )
         self.context_label.setText(
-            f"Displayed run: predictor {safe_line(result.predictor_name)} | dataset "
+            f"Displayed run: predictor {safe_line(result.predictor_name)}{mode_tag} | dataset "
             f"{safe_line(result.dataset.file_name)} | SHA-256 (LF-normalised) "
             f"{result.dataset.sha256_lf_normalized} | split {result.config.split} | "
             f"{result.report['counts']['total_cases']} cases | {result.started_at}"

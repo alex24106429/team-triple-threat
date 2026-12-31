@@ -8,7 +8,6 @@ measured independently per run and may differ).
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import threading
@@ -19,6 +18,10 @@ from typing import Any, Mapping
 
 from ..triage_benchmark.baselines import TriagePredictor, TriageResult
 from ..triage_benchmark.evaluator import evaluate_cases
+from ..triage_benchmark.reproducibility import (
+    LiveEvaluationApproval,
+    fingerprint_bytes as _core_fingerprint_bytes,
+)
 from ..triage_benchmark.schema import (
     BenchmarkCase,
     DatasetValidationError,
@@ -53,7 +56,7 @@ def fingerprint_bytes(raw: bytes) -> str:
     Matches the normalisation documented in DATASET_CARD_V1.md.
     """
 
-    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+    return _core_fingerprint_bytes(raw)
 
 
 def read_dataset(path: str | Path) -> tuple[list[BenchmarkCase], DatasetInfo]:
@@ -105,6 +108,7 @@ class _CancellablePredictor:
         self._inner = inner
         self._cancel = cancel_event
         self.name = getattr(inner, "name", inner.__class__.__name__)
+        self.run_metadata = getattr(inner, "run_metadata", None)
 
     def predict(self, case_input: Mapping[str, Any]) -> TriageResult:
         if self._cancel.is_set():
@@ -117,6 +121,8 @@ def execute_run(
     entry: PredictorEntry,
     split: str,
     cancel_event: threading.Event | None = None,
+    *,
+    live_approval: LiveEvaluationApproval | None = None,
 ) -> RunResult:
     """Run *entry* on *split* of the dataset at *dataset_path*."""
 
@@ -134,8 +140,18 @@ def execute_run(
     if cancel_event is not None:
         predictor = _CancellablePredictor(predictor, cancel_event)
 
+    dataset_info = {
+        "file_name": info.file_name,
+        "sha256_lf_normalized": info.sha256_lf_normalized,
+    }
     try:
-        report = evaluate_cases(cases, predictor, split=split)
+        report = evaluate_cases(
+            cases,
+            predictor,
+            split=split,
+            dataset_info=dataset_info,
+            live_approval=live_approval,
+        )
     except ValueError as exc:
         raise DashboardError(str(exc)) from exc
 
