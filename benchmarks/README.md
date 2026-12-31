@@ -92,6 +92,32 @@ python -m pytest benchmarks/tests -v
 python -m benchmarks.triage_benchmark --dataset benchmarks/dataset_v1.jsonl --split held_out
 ```
 
+## Benchmark Dashboard (standalone PyQt6 app)
+
+`benchmarks/dashboard/` is a standalone desktop dashboard for issue #25. It is
+separate from the production Kestrel GUI and the detection engine, and it reuses
+`triage_benchmark` unchanged (the benchmark core still works without PyQt6).
+
+```powershell
+# From the repository root (requires PyQt6)
+python -m benchmarks.dashboard
+
+# Dashboard tests (GUI tests run offscreen and are skipped if PyQt6 is missing)
+python -m pytest benchmarks/tests/test_dashboard_service.py benchmarks/tests/test_dashboard_gui.py -v
+```
+
+- Defaults to `dataset_v1.jsonl` and the `dev` split; runs the offline
+  Sigma-only baseline in a background thread. No network access.
+- The AI triage entry is a disabled placeholder; no AI results are ever shown
+  until a real `TriagePredictor` is registered in `dashboard/registry.py`.
+- A dataset is shown as a draft unless every case is marked `reviewed`; even
+  then the dashboard cannot verify a dataset freeze. Missing review metadata is
+  never treated as reviewed or frozen.
+- JSON exports record the dataset file name and LF-normalised SHA-256, split and
+  predictor of the run; absolute local paths are not written.
+- Results are marked STALE (and export is disabled) when the dataset, split or
+  predictor selection no longer matches the displayed run.
+
 ## Follow-up: CI coverage
 
 None of the current GitHub Actions workflows in `.github/workflows/` execute
