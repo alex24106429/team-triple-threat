@@ -10,6 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, runtime_checkable
 
+from .reproducibility import (
+    EXECUTION_MODE_OFFLINE_BASELINE,
+    ISOLATION_NONE_BASELINE,
+    RunMetadata,
+)
+
 ALLOWED_RESULT_STATUSES = frozenset({"ok", "timeout", "api_error", "invalid_output"})
 
 
@@ -45,6 +51,10 @@ class SigmaOnlyBaseline:
     """
 
     name = "sigma_only_baseline"
+    run_metadata = RunMetadata(
+        execution_mode=EXECUTION_MODE_OFFLINE_BASELINE,
+        evidence_isolation_boundary=ISOLATION_NONE_BASELINE,
+    )
 
     def predict(self, case_input: Mapping[str, Any]) -> TriageResult:
         alert = case_input.get("alert") or {}

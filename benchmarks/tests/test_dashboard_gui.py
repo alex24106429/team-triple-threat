@@ -485,3 +485,23 @@ def test_layout_is_scrollable_and_fits_small_screens(make_window) -> None:
     w.show()
     QApplication.processEvents()
     assert w.width() >= w.minimumWidth()
+
+
+def test_mocked_integration_run_is_explicitly_labeled_not_real_ai(make_window) -> None:
+    from benchmarks.triage_benchmark.reproducibility import (
+        EXECUTION_MODE_MOCKED_INTEGRATION,
+        RunMetadata,
+    )
+
+    class MockOnly:
+        name = "test_mock_predictor"
+        run_metadata = RunMetadata(execution_mode=EXECUTION_MODE_MOCKED_INTEGRATION)
+
+        def predict(self, case_input):
+            return TriageResult(verdict="uncertain")
+
+    reg = [PredictorEntry("mock_only", "Mock only (test)", MockOnly, True)]
+    w = make_window(registry=reg)
+    run_and_wait(w)
+    assert not w.errors
+    assert "MOCKED INTEGRATION (NOT REAL AI)" in w.context_label.text()

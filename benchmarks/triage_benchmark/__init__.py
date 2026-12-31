@@ -1,10 +1,38 @@
-"""Core types, baselines, and evaluator for the Phase 1 triage benchmark."""
+"""Core types, baselines, provisional adapter, and evaluator for the triage benchmark."""
 
+from .ai_adapter import (
+    PROVISIONAL_CONTRACT_STATUS,
+    TIMEOUT_ENFORCEMENT_NOTE,
+    AdapterPolicy,
+    ProviderFailureError,
+    ProvisionalAgentAdapter,
+    ProvisionalTriageCallable,
+    ReadOnlyCaseEvidence,
+    TransientProviderError,
+)
 from .baselines import SigmaOnlyBaseline, TriagePredictor, TriageResult
 from .evaluator import (
     METRIC_DEFINITIONS,
     evaluate_cases,
     format_text_report,
+)
+from .reproducibility import (
+    ALLOWED_EXECUTION_MODES,
+    ALLOWED_INFERENCE_SETTING_KEYS,
+    EXECUTION_MODE_LIVE_PROVIDER,
+    EXECUTION_MODE_MOCKED_INTEGRATION,
+    EXECUTION_MODE_OFFLINE_BASELINE,
+    GUARDED_LIVE_SPLITS,
+    ISOLATION_INJECTED_READ_ONLY_FIXTURE,
+    ISOLATION_NONE_BASELINE,
+    LiveEvaluationApproval,
+    LiveEvaluationGuardError,
+    RunMetadata,
+    assert_live_evaluation_allowed,
+    fingerprint_bytes,
+    fingerprint_dataset_file,
+    sanitize_error_message,
+    sanitize_run_metadata,
 )
 from .schema import (
     ALLOWED_CATEGORIES,
@@ -21,19 +49,43 @@ from .schema import (
 
 __all__ = [
     "ALLOWED_CATEGORIES",
+    "ALLOWED_EXECUTION_MODES",
+    "ALLOWED_INFERENCE_SETTING_KEYS",
     "ALLOWED_LABELS",
     "ALLOWED_SPLITS",
     "ALLOWED_VERDICTS",
+    "AdapterPolicy",
     "BenchmarkCase",
     "DatasetValidationError",
+    "EXECUTION_MODE_LIVE_PROVIDER",
+    "EXECUTION_MODE_MOCKED_INTEGRATION",
+    "EXECUTION_MODE_OFFLINE_BASELINE",
+    "GUARDED_LIVE_SPLITS",
+    "ISOLATION_INJECTED_READ_ONLY_FIXTURE",
+    "ISOLATION_NONE_BASELINE",
+    "LiveEvaluationApproval",
+    "LiveEvaluationGuardError",
     "METRIC_DEFINITIONS",
+    "PROVISIONAL_CONTRACT_STATUS",
+    "ProviderFailureError",
+    "ProvisionalAgentAdapter",
+    "ProvisionalTriageCallable",
+    "ReadOnlyCaseEvidence",
+    "RunMetadata",
     "SigmaOnlyBaseline",
+    "TIMEOUT_ENFORCEMENT_NOTE",
+    "TransientProviderError",
     "TriagePredictor",
     "TriageResult",
+    "assert_live_evaluation_allowed",
     "evaluate_cases",
     "extract_evidence_ref_ids",
+    "fingerprint_bytes",
+    "fingerprint_dataset_file",
     "format_text_report",
     "load_dataset",
+    "sanitize_error_message",
+    "sanitize_run_metadata",
     "to_predictor_input",
     "validate_dataset",
 ]

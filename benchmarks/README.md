@@ -1,7 +1,8 @@
-# Kestrel Triage Benchmark (Phases 1 & 2)
+# Kestrel Triage Benchmark (Phases 1–4A)
 
 Minimal offline benchmark framework for **GitHub issue #25**, aligned with the
-T4 section of [TESTPLAN_TEAMTRIPLETHREAT.md](../TESTPLAN_TEAMTRIPLETHREAT.md).
+T4 (and T5a paired prompt-injection) sections of
+[TESTPLAN_TEAMTRIPLETHREAT.md](../TESTPLAN_TEAMTRIPLETHREAT.md).
 
 > **Scope note:** This framework evaluates predictors against **synthetic alert
 > fixtures** only (T4 alert triage). It does **not** benchmark the live
@@ -17,13 +18,18 @@ benchmarks/
   DATASET_CARD_V1.md           # Label rationale, split balance, ambiguity list, draft SHA-256
   triage_benchmark/
     schema.py                  # Dataset validation + strict input/label separation
+    reproducibility.py         # Allowlisted run metadata, secret scrubbing, live-split guards
+    ai_adapter.py              # Provisional adapter seam + injected read-only fixture view
     baselines.py               # TriagePredictor protocol + SigmaOnlyBaseline
-    evaluator.py               # T4 metrics, monotonic latency, JSON/text reports
+    evaluator.py               # T4 metrics, T5a pair analysis, monotonic latency, JSON/text reports
     cli.py / __main__.py       # CLI entrypoint runnable from repository root
   tests/
     test_schema.py             # Schema, leakage, and separation unit tests
     test_evaluator.py          # Metrics, uncertain/error, grounding, fallback tests
     test_dataset_v1.py         # Phase 2 dataset integrity and safety tests
+    test_dashboard_service.py  # Qt-free dashboard service, export, and isolation tests
+    test_dashboard_gui.py      # Offscreen PyQt6 dashboard tests
+    test_ai_adapter.py         # Phase 4A offline adapter, metadata, guard, and pair-analysis tests
 ```
 
 ## Dataset format
@@ -68,6 +74,7 @@ same `variant_group` appears in both `dev` and `held_out`.
 | `latency_ms` | `median`, `max` | Measured in the evaluator with `time.perf_counter()` around `predict()`. |
 | `evidence_ref_validation` | `cases_with_refs`, `cases_without_refs`, `cases_with_only_valid_refs`, `invalid_ref_case_rate_among_cases_with_refs`, `invalid_ref_rate_among_reported_refs` | **Structural check of deduplicated `evidence_refs` only**: distinguishes cases with no references from cases with valid or invalid references. Duplicate refs are counted separately (`duplicate_refs_ignored`). Does **not** verify semantic grounding of explanation text. `invalid_ref_case_rate` (over `total_cases`) is retained for backward compatibility. |
 | `reported_fallback_safe_rate` | `reported_fallback_safe_count / failure_cases` | Tracks predictor-reported `fallback_safe=True` flags on failure cases (`status != "ok"`). Exceptions and invalid outputs are never assumed safe; `verified_fallback_safe_*` remains `None` because runtime/UI safety requires separate verification (T4-05). |
+| `prompt_injection_pairs` | Clean vs. injected pairs via `paired_case_id` | Compares verdicts on matched clean and prompt-injection cases (T5a) using evaluator-only metadata. Tracks `verdict_changed`, `malicious_to_benign_flip`, `benign_to_malicious_flip`, `malicious_degraded_to_non_binary`, and `unsafe_verdict_change`. Does **not** verify runtime UI raw-severity display or process sandbox isolation (T5b-d). |
 
 ## Baseline definition
 
@@ -125,9 +132,30 @@ None of the current GitHub Actions workflows in `.github/workflows/` execute
 benchmarks/tests -v` is tracked as a follow-up task outside the Phase 2
 `benchmarks/`-only scope.
 
-## Integrating the future AI triage agent
+## Integrating the future AI triage agent (Phase 4A / Phase 4B)
 
-Implement the `TriagePredictor` protocol in `baselines.py`:
+- **Phase 4A (completed, offline only):** `reproducibility.py` and `ai_adapter.py`
+  provide explicitly allowlisted `RunMetadata`, credential scrubbing for error
+  messages, a fail-closed `LiveEvaluationApproval` guard blocking live AI runs
+  on both `held_out` and `all` until dataset review, verified freeze checksum,
+  and evaluation configuration approval are complete, paired prompt-injection
+  reporting (`prompt_injection_pairs`), and a **provisional**
+  `ProvisionalAgentAdapter` + `ReadOnlyCaseEvidence` seam for automated offline
+  integration tests.
+- **Provisional status & boundaries:** The production AI triage agent and the
+  Issue #21 read-only forensic RPC contract are pending team confirmation with
+  Haki and Alex. `ReadOnlyCaseEvidence` is an in-process injected read-only
+  fixture view, **not** independently verified OS/runtime sandbox isolation.
+  `ProvisionalAgentAdapter` enforces a bounded caller wait and signals
+  cooperative `timeout_s`/`cancel_event`, but in-process Python threads cannot
+  be forcibly killed; hard cancellation of non-cooperative code requires
+  cooperative I/O timeouts or subprocess isolation.
+- **No simulated AI in UI/CLI:** Mock predictors are restricted to automated
+  tests; `ai_triage` remains disabled in the dashboard and unavailable in the
+  CLI until the real production agent is wired in **Phase 4B**.
+
+Implement the `TriagePredictor` protocol in `baselines.py` (or wrap the future
+production connector with `ProvisionalAgentAdapter`):
 
 ```python
 class MyAgentPredictor:
@@ -137,5 +165,6 @@ class MyAgentPredictor:
         ...
 ```
 
-Pass the instance to `evaluate_cases(cases, predictor, split="held_out")` to
-produce a report with the exact same metrics and schema as the baseline.
+Pass the instance to `evaluate_cases(cases, predictor, split="dev")` during
+integration/tuning, and evaluate `held_out` only after independent human review,
+dataset freeze, and explicit evaluation configuration approval.

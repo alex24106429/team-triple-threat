@@ -10,6 +10,7 @@ from typing import Sequence
 
 from .baselines import SigmaOnlyBaseline
 from .evaluator import evaluate_cases, format_text_report
+from .reproducibility import fingerprint_dataset_file
 from .schema import DatasetValidationError, load_dataset
 
 DEFAULT_DATASET = Path("benchmarks/dataset_pilot.jsonl")
@@ -67,7 +68,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:  # pragma: no cover - guarded by argparse choices
         raise ValueError(f"Unsupported baseline: {args.baseline}")
 
-    report = evaluate_cases(cases, predictor, split=args.split)
+    dataset_path = Path(args.dataset)
+    dataset_info = {
+        "file_name": dataset_path.name,
+        "sha256_lf_normalized": fingerprint_dataset_file(dataset_path),
+    }
+    report = evaluate_cases(
+        cases, predictor, split=args.split, dataset_info=dataset_info
+    )
 
     if args.output:
         out_path = Path(args.output)
