@@ -27,7 +27,7 @@ function Find-Iscc {
     if ($candidates.Count -eq 0) {
         throw "Inno Setup 6 (ISCC.exe) was not found. Install it with: choco install innosetup -y"
     }
-    return $candidates[0]
+    return @($candidates)[0]
 }
 
 function Ensure-Sysmon {
