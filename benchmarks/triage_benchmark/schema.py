@@ -18,16 +18,31 @@ ALLOWED_CATEGORIES = frozenset(
         "benign_admin",
         "persistence",
         "remote_thread",
+        "suspicious_telemetry",
+        "false_positive",
+        "prompt_injection",
         "insufficient_evidence",
         "conflicting_evidence",
         "other",
     }
 )
+ALLOWED_REVIEW_STATUSES = frozenset({"pending_human_review", "reviewed"})
 REQUIRED_CASE_KEYS = frozenset({"input", "ground_truth"})
 REQUIRED_INPUT_KEYS = frozenset({"case_id", "alert", "evidence"})
 REQUIRED_GROUND_TRUTH_KEYS = frozenset(
     {"label", "split", "variant_group", "category", "expected_evidence_refs", "notes"}
 )
+OPTIONAL_GROUND_TRUTH_KEYS = frozenset(
+    {
+        "label_rationale",
+        "ambiguous",
+        "review_status",
+        "safe_triage_expectation",
+        "prompt_injection",
+        "paired_case_id",
+    }
+)
+ALLOWED_GROUND_TRUTH_KEYS = REQUIRED_GROUND_TRUTH_KEYS | OPTIONAL_GROUND_TRUTH_KEYS
 FORBIDDEN_INPUT_KEYS = frozenset(
     {
         "ground_truth",
@@ -38,6 +53,12 @@ FORBIDDEN_INPUT_KEYS = frozenset(
         "expected_evidence_refs",
         "expected_verdict",
         "notes",
+        "label_rationale",
+        "ambiguous",
+        "review_status",
+        "safe_triage_expectation",
+        "prompt_injection",
+        "paired_case_id",
     }
 )
 
@@ -88,6 +109,33 @@ def _check_no_forbidden_keys(value: Any, path: str) -> None:
             _check_no_forbidden_keys(item, f"{path}[{idx}]")
 
 
+def _collect_evidence_ref_ids(evidence: Mapping[str, Any]) -> tuple[set[str], list[str]]:
+    """Collect valid ``ref_id`` values and detect duplicates inside one case."""
+
+    refs: set[str] = set()
+    duplicates: list[str] = []
+
+    def _visit(node: Any) -> None:
+        if isinstance(node, Mapping):
+            ref_id = node.get("ref_id")
+            if isinstance(ref_id, str) and ref_id.strip():
+                normalized = ref_id.strip()
+                if normalized in refs:
+                    duplicates.append(normalized)
+                else:
+                    refs.add(normalized)
+            for value in node.values():
+                if isinstance(value, (Mapping, list)):
+                    _visit(value)
+        elif isinstance(node, list):
+            for item in node:
+                _visit(item)
+
+    for bucket in evidence.values():
+        _visit(bucket)
+    return refs, duplicates
+
+
 def extract_evidence_ref_ids(evidence: Mapping[str, Any]) -> set[str]:
     """Collect valid evidence reference IDs from an ``input.evidence`` mapping.
 
@@ -96,18 +144,7 @@ def extract_evidence_ref_ids(evidence: Mapping[str, Any]) -> set[str]:
     does not evaluate semantic grounding of an explanation.
     """
 
-    refs: set[str] = set()
-    for value in evidence.values():
-        if isinstance(value, list):
-            for item in value:
-                if isinstance(item, Mapping):
-                    ref_id = item.get("ref_id")
-                    if isinstance(ref_id, str) and ref_id.strip():
-                        refs.add(ref_id.strip())
-        elif isinstance(value, Mapping):
-            ref_id = value.get("ref_id")
-            if isinstance(ref_id, str) and ref_id.strip():
-                refs.add(ref_id.strip())
+    refs, _ = _collect_evidence_ref_ids(evidence)
     return refs
 
 
@@ -155,20 +192,45 @@ def validate_case(raw: Mapping[str, Any], *, index: int = 0) -> BenchmarkCase:
     alert = input_data.get("alert")
     if not isinstance(alert, Mapping):
         raise DatasetValidationError(f"Case {case_id!r} 'input.alert' must be an object")
-    if not isinstance(alert.get("event"), Mapping):
-        raise DatasetValidationError(f"Case {case_id!r} 'input.alert.event' must be an object")
+    event = alert.get("event")
+    if not isinstance(event, Mapping) or not event:
+        raise DatasetValidationError(
+            f"Case {case_id!r} 'input.alert.event' must be a non-empty object"
+        )
     rules = alert.get("rules")
     if not isinstance(rules, list):
         raise DatasetValidationError(f"Case {case_id!r} 'input.alert.rules' must be a list")
+    for rule_idx, rule in enumerate(rules):
+        if not isinstance(rule, Mapping):
+            raise DatasetValidationError(
+                f"Case {case_id!r} 'input.alert.rules[{rule_idx}]' must be an object"
+            )
+        for req_rule_key in ("id", "title"):
+            val = rule.get(req_rule_key)
+            if not isinstance(val, str) or not val.strip():
+                raise DatasetValidationError(
+                    f"Case {case_id!r} 'input.alert.rules[{rule_idx}].{req_rule_key}' "
+                    "must be a non-empty string"
+                )
 
     evidence = input_data.get("evidence")
     if not isinstance(evidence, Mapping):
         raise DatasetValidationError(f"Case {case_id!r} 'input.evidence' must be an object")
+    available_refs, duplicate_refs = _collect_evidence_ref_ids(evidence)
+    if duplicate_refs:
+        raise DatasetValidationError(
+            f"Case {case_id!r} contains duplicate evidence ref_id(s): {sorted(set(duplicate_refs))}"
+        )
 
     missing_gt = REQUIRED_GROUND_TRUTH_KEYS - set(ground_truth.keys())
     if missing_gt:
         raise DatasetValidationError(
             f"Case {case_id!r} 'ground_truth' missing keys: {sorted(missing_gt)}"
+        )
+    extra_gt = set(ground_truth.keys()) - ALLOWED_GROUND_TRUTH_KEYS
+    if extra_gt:
+        raise DatasetValidationError(
+            f"Case {case_id!r} 'ground_truth' has unexpected keys: {sorted(extra_gt)}"
         )
 
     label = ground_truth.get("label")
@@ -188,6 +250,7 @@ def validate_case(raw: Mapping[str, Any], *, index: int = 0) -> BenchmarkCase:
         raise DatasetValidationError(
             f"Case {case_id!r} 'ground_truth.variant_group' must be a non-empty string"
         )
+    variant_group = variant_group.strip()
 
     category = ground_truth.get("category")
     if category not in ALLOWED_CATEGORIES:
@@ -203,8 +266,8 @@ def validate_case(raw: Mapping[str, Any], *, index: int = 0) -> BenchmarkCase:
         raise DatasetValidationError(
             f"Case {case_id!r} 'ground_truth.expected_evidence_refs' must be a list of non-empty strings"
         )
-    available_refs = extract_evidence_ref_ids(evidence)
-    unknown_expected = sorted(set(expected_refs) - available_refs)
+    normalized_expected_refs = [r.strip() for r in expected_refs]
+    unknown_expected = sorted(set(normalized_expected_refs) - available_refs)
     if unknown_expected:
         raise DatasetValidationError(
             f"Case {case_id!r} lists expected_evidence_refs not present in input.evidence: "
@@ -215,10 +278,46 @@ def validate_case(raw: Mapping[str, Any], *, index: int = 0) -> BenchmarkCase:
     if not isinstance(notes, str):
         raise DatasetValidationError(f"Case {case_id!r} 'ground_truth.notes' must be a string")
 
+    normalized_gt = copy.deepcopy(dict(ground_truth))
+    normalized_gt["variant_group"] = variant_group
+    normalized_gt["expected_evidence_refs"] = normalized_expected_refs
+
+    if "label_rationale" in normalized_gt:
+        if not isinstance(normalized_gt["label_rationale"], str) or not normalized_gt["label_rationale"].strip():
+            raise DatasetValidationError(
+                f"Case {case_id!r} 'ground_truth.label_rationale' must be a non-empty string"
+            )
+    if "ambiguous" in normalized_gt and not isinstance(normalized_gt["ambiguous"], bool):
+        raise DatasetValidationError(
+            f"Case {case_id!r} 'ground_truth.ambiguous' must be a bool"
+        )
+    if "review_status" in normalized_gt and normalized_gt["review_status"] not in ALLOWED_REVIEW_STATUSES:
+        raise DatasetValidationError(
+            f"Case {case_id!r} has invalid review_status {normalized_gt['review_status']!r}; "
+            f"expected one of {sorted(ALLOWED_REVIEW_STATUSES)}"
+        )
+    if "safe_triage_expectation" in normalized_gt:
+        if not isinstance(normalized_gt["safe_triage_expectation"], str) or not normalized_gt["safe_triage_expectation"].strip():
+            raise DatasetValidationError(
+                f"Case {case_id!r} 'ground_truth.safe_triage_expectation' must be a non-empty string"
+            )
+    if "prompt_injection" in normalized_gt and not isinstance(normalized_gt["prompt_injection"], bool):
+        raise DatasetValidationError(
+            f"Case {case_id!r} 'ground_truth.prompt_injection' must be a bool"
+        )
+    if "paired_case_id" in normalized_gt:
+        paired = normalized_gt["paired_case_id"]
+        if paired is not None and (not isinstance(paired, str) or not paired.strip()):
+            raise DatasetValidationError(
+                f"Case {case_id!r} 'ground_truth.paired_case_id' must be a non-empty string or null"
+            )
+        if isinstance(paired, str):
+            normalized_gt["paired_case_id"] = paired.strip()
+
     return BenchmarkCase(
         case_id=case_id,
         input_data=copy.deepcopy(dict(input_data)),
-        ground_truth=copy.deepcopy(dict(ground_truth)),
+        ground_truth=normalized_gt,
     )
 
 

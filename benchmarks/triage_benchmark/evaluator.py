@@ -46,7 +46,8 @@ METRIC_DEFINITIONS: dict[str, str] = {
     ),
     "evidence_ref_validation": (
         "Structural check of deduplicated evidence_refs against input.evidence. "
-        "This does NOT verify semantic grounding of explanation text."
+        "Distinguishes cases with no references from cases with valid or invalid "
+        "references. This does NOT verify semantic grounding of explanation text."
     ),
     "fallback": (
         "Distinguishes predictor-reported fallback_safe flags from verified safe "
@@ -117,7 +118,9 @@ def _normalize_result(raw: Any) -> tuple[TriageResult, bool | None]:
             f"Non-ok status {status!r} cannot carry binary verdict {verdict!r}"
         )
     if verdict == "error" and status == "ok":
-        status = "invalid_output"
+        return _invalid_output(
+            "Inconsistent TriageResult: verdict='error' cannot have status='ok'"
+        )
 
     confidence = raw.confidence
     if confidence is not None:
@@ -185,7 +188,11 @@ def evaluate_cases(
     unique_refs_reported_total = 0
     unique_refs_invalid_total = 0
     duplicate_refs_total = 0
+    cases_with_refs = 0
+    cases_without_refs = 0
+    cases_with_only_valid_refs = 0
     cases_with_invalid_ref = 0
+    per_category: dict[str, dict[str, int]] = {}
 
     per_case: list[dict[str, Any]] = []
 
@@ -244,6 +251,29 @@ def evaluate_cases(
             else:
                 incorrect_confidences.append(result.confidence)
 
+        cat_stats = per_category.setdefault(
+            case.category,
+            {
+                "total": 0,
+                "ground_truth_malicious": 0,
+                "ground_truth_benign": 0,
+                "correct": 0,
+                "uncertain": 0,
+                "error": 0,
+            },
+        )
+        cat_stats["total"] += 1
+        if truth == "malicious":
+            cat_stats["ground_truth_malicious"] += 1
+        else:
+            cat_stats["ground_truth_benign"] += 1
+        if is_correct:
+            cat_stats["correct"] += 1
+        elif verdict == "uncertain":
+            cat_stats["uncertain"] += 1
+        elif verdict == "error":
+            cat_stats["error"] += 1
+
         available_refs = extract_evidence_ref_ids(case.input_data.get("evidence") or {})
         unique_refs = list(dict.fromkeys(result.evidence_refs))
         duplicate_count = len(result.evidence_refs) - len(unique_refs)
@@ -252,8 +282,14 @@ def evaluate_cases(
         unique_refs_reported_total += len(unique_refs)
         unique_refs_invalid_total += len(invalid_refs)
         duplicate_refs_total += duplicate_count
-        if invalid_refs:
-            cases_with_invalid_ref += 1
+        if unique_refs:
+            cases_with_refs += 1
+            if invalid_refs:
+                cases_with_invalid_ref += 1
+            else:
+                cases_with_only_valid_refs += 1
+        else:
+            cases_without_refs += 1
 
         per_case.append(
             {
@@ -340,15 +376,27 @@ def evaluate_cases(
         "evidence_ref_validation": {
             "note": (
                 "Structural validation of deduplicated evidence_refs only: checks "
-                "whether reported evidence_refs exist in input.evidence. Semantic "
-                "grounding of prose claims is NOT evaluated automatically in Phase 1."
+                "whether reported evidence_refs exist in input.evidence. Cases with "
+                "no references are counted separately from cases with only valid "
+                "references. Semantic grounding of prose claims is NOT evaluated "
+                "automatically in Phase 1/2."
             ),
             "unique_refs_reported": unique_refs_reported_total,
             "unique_refs_invalid": unique_refs_invalid_total,
             "duplicate_refs_ignored": duplicate_refs_total,
+            "cases_with_refs": cases_with_refs,
+            "cases_without_refs": cases_without_refs,
+            "cases_with_only_valid_refs": cases_with_only_valid_refs,
             "cases_with_invalid_ref": cases_with_invalid_ref,
             "invalid_ref_case_rate": _safe_ratio(cases_with_invalid_ref, total),
+            "invalid_ref_case_rate_among_cases_with_refs": _safe_ratio(
+                cases_with_invalid_ref, cases_with_refs
+            ),
+            "invalid_ref_rate_among_reported_refs": _safe_ratio(
+                unique_refs_invalid_total, unique_refs_reported_total
+            ),
         },
+        "per_category": per_category,
         "fallback": {
             "note": (
                 "Predictor-reported fallback_safe flags are NOT treated as verified "
@@ -407,7 +455,11 @@ def format_text_report(report: dict[str, Any]) -> str:
         f"  false_positive_rate : {_fmt(m['false_positive_rate'])}  (FP/ground_truth_benign)",
         "",
         f"Latency   : median={lat['median']:.4f} ms  max={lat['max']:.4f} ms",
-        f"Evidence  : unique_reported={ev['unique_refs_reported']}  "
+        f"Evidence  : cases_with_refs={ev['cases_with_refs']}  "
+        f"cases_without_refs={ev['cases_without_refs']}  "
+        f"only_valid_cases={ev['cases_with_only_valid_refs']}  "
+        f"invalid_cases={ev['cases_with_invalid_ref']}  "
+        f"unique_reported={ev['unique_refs_reported']}  "
         f"unique_invalid={ev['unique_refs_invalid']}  "
         f"duplicates_ignored={ev['duplicate_refs_ignored']}  "
         "(structural ref check only; NOT semantic grounding)",
