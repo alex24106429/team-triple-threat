@@ -1,19 +1,20 @@
-# Kestrel Triage Benchmark (Phase 1)
+# Kestrel Triage Benchmark (Phases 1 & 2)
 
 Minimal offline benchmark framework for **GitHub issue #25**, aligned with the
 T4 section of [TESTPLAN_TEAMTRIPLETHREAT.md](../TESTPLAN_TEAMTRIPLETHREAT.md).
 
-> **Scope note:** Phase 1 evaluates predictors against **synthetic alert
-> fixtures** only. It does **not** benchmark the live `sigmatch` Sigma detection
-> engine, does **not** execute malware or real malicious commands, and does
-> **not** call external LLM APIs. The full 30–50 case dataset and live AI
-> triage comparison are out of scope for Phase 1.
+> **Scope note:** This framework evaluates predictors against **synthetic alert
+> fixtures** only (T4 alert triage). It does **not** benchmark the live
+> `sigmatch` Sigma detection engine (T2), does **not** execute malware or real
+> malicious commands, and does **not** call external LLM APIs.
 
 ## Layout
 
 ```text
 benchmarks/
-  dataset_pilot.jsonl          # 7 fictional synthetic pilot cases
+  dataset_pilot.jsonl          # 7 fictional synthetic pilot cases (Phase 1, preserved)
+  dataset_v1.jsonl             # 36 fictional synthetic cases (Phase 2 draft, pending human review)
+  DATASET_CARD_V1.md           # Label rationale, split balance, ambiguity list, draft SHA-256
   triage_benchmark/
     schema.py                  # Dataset validation + strict input/label separation
     baselines.py               # TriagePredictor protocol + SigmaOnlyBaseline
@@ -22,6 +23,7 @@ benchmarks/
   tests/
     test_schema.py             # Schema, leakage, and separation unit tests
     test_evaluator.py          # Metrics, uncertain/error, grounding, fallback tests
+    test_dataset_v1.py         # Phase 2 dataset integrity and safety tests
 ```
 
 ## Dataset format
@@ -31,14 +33,27 @@ keys:
 
 - `input`: the only data passed to a `TriagePredictor` (exact top-level keys:
   `case_id`, `alert`, `evidence`). Unexpected top-level keys are rejected.
-  Ground-truth keys (`ground_truth`, `ground_truth_label`, `label`, `split`,
-  `variant_group`, `expected_evidence_refs`, `expected_verdict`, `notes`) are
-  rejected recursively inside any nested mapping or sequence in `input`.
-- `ground_truth`: evaluator-only metadata (`label`, `split`, `variant_group`,
-  `category`, `expected_evidence_refs`, `notes`).
+  Evaluator-only keys (`ground_truth`, `ground_truth_label`, `label`, `split`,
+  `variant_group`, `expected_evidence_refs`, `expected_verdict`, `notes`,
+  `label_rationale`, `ambiguous`, `review_status`, `safe_triage_expectation`,
+  `prompt_injection`, `paired_case_id`) are rejected recursively inside any
+  nested mapping or sequence in `input`.
+- `ground_truth`: evaluator-only metadata. Required keys: `label`, `split`,
+  `variant_group`, `category`, `expected_evidence_refs`, `notes`. Optional
+  validated keys: `label_rationale`, `ambiguous`, `review_status`,
+  `safe_triage_expectation`, `prompt_injection`, `paired_case_id`. Unexpected
+  keys in `ground_truth` are rejected.
 
-Cross-case validation enforces unique `case_id` values and rejects split
-leakage where the same `variant_group` appears in both `dev` and `held_out`.
+Cross-case validation enforces unique `case_id` values, rejects duplicate
+`ref_id` values within a case, strips whitespace before checking
+`variant_group`/`expected_evidence_refs`, and rejects split leakage where the
+same `variant_group` appears in both `dev` and `held_out`.
+
+> **Dataset status:** `dataset_v1.jsonl` is currently a **draft** with all 36
+> cases marked `pending_human_review`. See [DATASET_CARD_V1.md](DATASET_CARD_V1.md)
+> for the initial draft SHA-256 checksum (computed with normalized LF line
+> endings for cross-platform consistency). Do not treat the dataset as frozen
+> until human review is completed.
 
 ## Metric definitions and denominators
 
@@ -51,7 +66,7 @@ leakage where the same `variant_group` appears in both `dev` and `held_out`.
 | `false_negative_rate` | `(FN + uncertain_on_malicious + error_on_malicious) / ground_truth_malicious` | Equals `1 - recall`. |
 | `false_positive_rate` | `FP / ground_truth_benign` | Denominator includes **all** benign cases. |
 | `latency_ms` | `median`, `max` | Measured in the evaluator with `time.perf_counter()` around `predict()`. |
-| `evidence_ref_validation` | `invalid_ref_case_rate` | **Structural check of deduplicated `evidence_refs` only**: verifies that unique reported references exist in `input.evidence`. Duplicate refs are counted separately (`duplicate_refs_ignored`). Does **not** verify semantic grounding of explanation text. |
+| `evidence_ref_validation` | `cases_with_refs`, `cases_without_refs`, `cases_with_only_valid_refs`, `invalid_ref_case_rate_among_cases_with_refs`, `invalid_ref_rate_among_reported_refs` | **Structural check of deduplicated `evidence_refs` only**: distinguishes cases with no references from cases with valid or invalid references. Duplicate refs are counted separately (`duplicate_refs_ignored`). Does **not** verify semantic grounding of explanation text. `invalid_ref_case_rate` (over `total_cases`) is retained for backward compatibility. |
 | `reported_fallback_safe_rate` | `reported_fallback_safe_count / failure_cases` | Tracks predictor-reported `fallback_safe=True` flags on failure cases (`status != "ok"`). Exceptions and invalid outputs are never assumed safe; `verified_fallback_safe_*` remains `None` because runtime/UI safety requires separate verification (T4-05). |
 
 ## Baseline definition
@@ -72,7 +87,17 @@ python -m benchmarks.triage_benchmark --split held_out --format json
 
 # Run unit tests
 python -m pytest benchmarks/tests -v
+
+# Run Sigma-only baseline on the Phase 2 draft dataset
+python -m benchmarks.triage_benchmark --dataset benchmarks/dataset_v1.jsonl --split held_out
 ```
+
+## Follow-up: CI coverage
+
+None of the current GitHub Actions workflows in `.github/workflows/` execute
+`benchmarks/tests`. Adding a lightweight CI job for `python -m pytest
+benchmarks/tests -v` is tracked as a follow-up task outside the Phase 2
+`benchmarks/`-only scope.
 
 ## Integrating the future AI triage agent
 

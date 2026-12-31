@@ -148,3 +148,31 @@ def test_to_predictor_input_rejects_mutated_unexpected_top_level_key() -> None:
     case.input_data["extra_meta"] = "should not leak"
     with pytest.raises(DatasetValidationError, match="Unexpected top-level key"):
         to_predictor_input(case)
+
+
+def test_variant_group_whitespace_cannot_bypass_split_leakage() -> None:
+    c1 = validate_case(_sample_raw_case("c-1", split="dev", variant_group="vg-space"))
+    c2 = validate_case(_sample_raw_case("c-2", split="held_out", variant_group=" vg-space "))
+    with pytest.raises(DatasetValidationError, match="Split leakage"):
+        validate_dataset([c1, c2])
+
+
+def test_new_ground_truth_metadata_keys_are_forbidden_in_input() -> None:
+    raw = _sample_raw_case()
+    raw["input"]["safe_triage_expectation"] = "report uncertain"
+    with pytest.raises(DatasetValidationError, match="Forbidden ground-truth key"):
+        validate_case(raw)
+
+
+def test_unexpected_ground_truth_key_is_rejected() -> None:
+    raw = _sample_raw_case()
+    raw["ground_truth"]["ambigous"] = True
+    with pytest.raises(DatasetValidationError, match="unexpected keys"):
+        validate_case(raw)
+
+
+def test_duplicate_evidence_ref_id_within_case_is_rejected() -> None:
+    raw = _sample_raw_case()
+    raw["input"]["evidence"]["network_connections"] = [{"ref_id": "ev-1", "pid": 100}]
+    with pytest.raises(DatasetValidationError, match="duplicate evidence ref_id"):
+        validate_case(raw)

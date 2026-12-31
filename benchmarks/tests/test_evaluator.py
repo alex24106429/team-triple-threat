@@ -160,6 +160,11 @@ def test_evidence_ref_validation_deduplicates_and_keeps_explanation() -> None:
     assert report["cases"][0]["explanation"] == "Observed synthetic suspicious behavior in ev-real."
     assert report["cases"][0]["evidence_refs"] == ["ev-real", "ev-hallucinated"]
     assert report["cases"][0]["duplicate_evidence_ref_count"] == 2
+    assert ev["cases_with_refs"] == 1
+    assert ev["cases_without_refs"] == 0
+    assert ev["cases_with_only_valid_refs"] == 0
+    assert ev["invalid_ref_case_rate_among_cases_with_refs"] == 1.0
+    assert ev["invalid_ref_rate_among_reported_refs"] == 0.5
 
 
 def test_invalid_predictor_output_is_captured_safely() -> None:
@@ -186,6 +191,7 @@ def test_invalid_predictor_output_is_captured_safely() -> None:
         TriageResult(verdict="malicious", confidence=float("nan")),
         TriageResult(verdict="malicious", confidence=True),  # type: ignore[arg-type]
         TriageResult(verdict="malicious", status="timeout", fallback_safe=True),
+        TriageResult(verdict="error", status="ok", fallback_safe=True),
         TriageResult(verdict="malicious", error=404),  # type: ignore[arg-type]
     ],
 )
